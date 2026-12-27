@@ -3,6 +3,12 @@ __pycache__/
 *.pyc
 # Output locali delle run (i risultati del paper restano tracciati nei commit originali)
 **/Resultados/
-# Risultati rientrati da Magellano (magellano/pull_results.sh)
-magellano_results/
+# Risultati rientrati da Magellano (magellano/pull_results.sh): solo i dati,
+# gli script di analisi che producono i numeri dell'articolo sono tracciati
+magellano_results/*
+!magellano_results/_scripts/
+magellano_results/_scripts/sacct_*.txt
+# PDF di terzi e Zone.Identifier di WSL
+docs/*.pdf
+*:Zone.Identifier
 *.ipynb_checkpoints/

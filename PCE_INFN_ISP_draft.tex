@@ -1,0 +1,410 @@
+\documentclass[aps,preprint,onecolumn,notitlepage,nofootinbib]{revtex4-2}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,booktabs,graphicx}
+\usepackage{algpseudocode}   % the float of algorithm.sty clashes with revtex4-2: the algorithm is set inside a table float
+\usepackage{xcolor}
+\usepackage[colorlinks=true,citecolor=blue,linkcolor=blue,urlcolor=blue]{hyperref}
+
+% Editorial placeholders: remove before submission.
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\begin{document}
+\title{Replication Study of Pauli Correlation Encoding for Semiprime Factorization Using Classical High-Performance Computing}
+\author{Author One}
+\affiliation{Affiliation to be specified}
+\author{Author Two}
+\affiliation{Affiliation to be specified}
+\date{\today}
+
+\begin{abstract}
+We present an independent replication of the Pauli Correlation Encoding (PCE) benchmarks for semiprime factorization reported by Alonso \emph{et al.}, focusing on the difference-of-two-squares encoding with compression parameter $k=4$. Exact classical statevector simulations on high-performance computing resources (800 runs, 1.3~$\times 10^4$ core-hours) reproduce the reported success fractions across 14 instances from 10 to 39 bits---every per-instance 95\% confidence interval overlaps the published one---when the configurations underlying the published runs are matched. Inspection of the released code and output records identifies consequential differences from the paper's description, including factor reconstruction, regularization, and penalty weights: the records at 26--32 bits were produced with a penalty weight of 10 rather than the stated $\lambda=N$, and two of the published successes above 32 bits are end-of-budget decodings rather than optimizer convergences. We also run an extended benchmark on the 40 previously unseen semiprimes (4--23 bits) of the annealing benchmark of Curato \emph{et al.}, with 20 independent runs per instance, to assess instance-to-instance variability and to place PCE side by side with simulated quantum annealing and multistart simulated annealing on identical instances. With $k=3$ and an untuned differential-evolution configuration, PCE factorized every instance up to 19 bits in all 20 runs, in seconds of single-core time, independently of the bit-length balance of the factors; at 20--23 bits the success fraction is 12--20 out of 20, but most of the successes at 23 bits are recovered by decoding a non-converged state rather than by convergence. Together, these analyses aim to clarify the reproducibility and practical limitations of the investigated PCE approach.
+\end{abstract}
+\maketitle
+
+\section{Introduction}\label{sec:introduction}
+
+Integer factorization is a canonical computational problem with central relevance to public-key cryptography, most notably the RSA cryptosystem, and it has become a standard benchmark for assessing emerging computational paradigms, including quantum and quantum-inspired optimization methods \cite{Curato2026}. While Shor's algorithm demonstrates that fault-tolerant quantum computers could factor large integers efficiently, current quantum hardware remains far from the scale required for cryptographically relevant instances. As a consequence, heuristic approaches that recast factorization as a binary optimization problem---to be attacked with quantum annealers, variational circuits, or their classical simulations---continue to attract attention, and with them the need for careful, reproducible benchmarking that separates genuine algorithmic effects from tuning, budget and instance effects.
+
+Pauli Correlation Encoding (PCE) is a recently proposed variational framework in which $m$ binary variables are encoded not in $m$ qubits but in the signs of $m$ Pauli expectation values of a parameterized state on $n = O(m^{1/k})$ qubits, $k$ being the Pauli weight of the encoding observables \cite{Bosco2026}. Alonso \emph{et al.}\ \cite{Alonso2026} applied PCE to semiprime factorization through two encodings: a ``basic'' encoding of the factors $p$ and $q$, and a \emph{difference-of-two-squares} (DoTS) encoding of two integers $a,b$ with $a^2 \equiv b^2 \pmod N$, from which a factor is recovered via a greatest common divisor. With $k=4$ and differential evolution as the classical optimizer, they reported factorizations of semiprimes of up to 36--39 bits using only six or seven simulated qubits. The appeal of this result lies in the qubit count; its practical meaning, however, depends on the total computational cost hidden in the classical loop---tens of millions of exact circuit evaluations per run---and on how robustly the success rates generalize beyond the published instances.
+
+The present work is a replication study in the sense of Curato \emph{et al.}\ \cite{Curato2026}, who recently benchmarked simulated quantum annealing (SQA), simulated annealing (SA) and asynchronous parallel simulated annealing (A-PSA) on QUBO-based semiprime factorization with an explicit emphasis on reproducibility: documented solver configurations, Bayesian tuning under a fixed computational budget, success probabilities with confidence intervals and time-to-solution. We adopt the same attitude towards PCE. Our contribution is \emph{not} a new factorization algorithm, nor a claim of quantum advantage: all circuits are simulated exactly on classical CPUs. The objectives are three.
+\begin{enumerate}
+\item \textbf{Reproduce} the published PCE/DoTS benchmarks of \cite{Alonso2026} for the 14 semiprimes (10--39 bits) whose output records were released with the code, under independently re-implemented exact simulation.
+\item \textbf{Reconcile} the manuscript, the released code and the actual experimental settings. The released repository contains two variants of the objective function and output records whose final costs are inconsistent with the penalty weight stated in the paper; we document these differences and their effect.
+\item \textbf{Generalize} to previously unseen instances: the 40 semiprimes of Table~I of \cite{Curato2026}, from 4 to 23 bits, many of which are unbalanced ($p$ and $q$ of different bit length), with 20 independent runs each (800 runs). Because these instances were solved by SQA, SA and A-PSA in \cite{Curato2026} with published success probabilities, they allow a direct, instance-by-instance comparison between PCE and annealing-based heuristics.
+\end{enumerate}
+
+The paper is organized as follows. Section~\ref{sec:framework} recalls the DoTS encoding, the PCE mapping and the optimizer. Section~\ref{sec:consistency} describes the algorithm as implemented and the points where implementation and description diverge. Section~\ref{sec:protocol} specifies the computational protocol, Section~\ref{sec:results} the results, and Sections~\ref{sec:discussion}--\ref{sec:conclusions} discuss limitations and conclusions.
+
+\section{Methods}\label{sec:framework}
+
+\subsection{Difference-of-two-squares encoding}
+
+Let $N=pq$ be an odd semiprime with $\ell_N = \lceil \log_2 N \rceil$ bits. The DoTS encoding looks for two integers $0 \le a, b < N$ satisfying the congruence
+\begin{equation}\label{eq:dots}
+a^2 \equiv b^2 \pmod N, \qquad a \not\equiv \pm b \pmod N .
+\end{equation}
+Since $a^2 - b^2 = (a-b)(a+b) \equiv 0 \pmod N$ while neither factor is a multiple of $N$, each prime divides exactly one of $a-b$ and $a+b$, and
+\begin{equation}\label{eq:gcd}
+\gcd(a-b, N) \in \{p, q\}
+\end{equation}
+is a nontrivial factor. This is the classical Fermat/Dixon argument underlying the quadratic sieve; what changes here is that $a$ and $b$ are not produced by sieving but are the output of a variational optimizer. The binary variables are the $\ell_N$ bits of $a$ and the $\ell_N$ bits of $b$, so $m = 2\ell_N$ (no bit is fixed; in particular the least significant bits are free, unlike the basic encoding of \cite{Alonso2026}). The number of variables therefore does not depend on how the bits of $N$ are split between $p$ and $q$: unbalanced semiprimes require no special treatment, in contrast with multiplication-table or $(N-pq)^2$ encodings, where the bit lengths $\ell_p, \ell_q$ must be chosen in advance and iterated over \cite{Curato2026}.
+
+The candidate-factor extraction rule deserves an explicit statement, because the article and the released code differ. Reference \cite{Alonso2026} defines
+\begin{equation}\label{eq:paperpq}
+x_p = \gcd(x_a - x_b, N), \qquad x_q = \gcd(x_a + x_b, N),
+\end{equation}
+whereas the released implementation computes the second factor by division (Sec.~\ref{sec:consistency}). The two rules coincide whenever Eq.~\eqref{eq:dots} holds, and differ only in the value assigned to unsuccessful candidates, which matters for the cost function.
+
+\subsection{Pauli correlation encoding}
+
+PCE \cite{Bosco2026,Alonso2026} represents $m$ binary variables by the signs of $m$ expectation values of Pauli strings $\Pi_i$ of weight $k$ in a parameterized state $|\psi(\theta)\rangle = U(\theta)|0\rangle^{\otimes n}$:
+\begin{equation}\label{eq:pce}
+x_i(\theta) = \tfrac{1}{2}\bigl(1 + \operatorname{sgn}\langle \Pi_i \rangle_\theta\bigr) \in \{0,1\}, \qquad i = 1,\dots,m .
+\end{equation}
+In the implementation of \cite{Alonso2026} the strings are homogeneous: each $\Pi_i$ is a product of $k$ identical Paulis ($X^{\otimes k}$, $Y^{\otimes k}$ or $Z^{\otimes k}$) on a $k$-subset of the $n$ qubits, so that all $3\binom{n}{k}$ available strings can be estimated from three measurement settings (all qubits in the $X$, $Y$ or $Z$ basis). The number of qubits is the smallest $n$ with $3\binom{n}{k} \ge m$; the $m$ variables are assigned to $\lfloor m/3 \rfloor$ strings of type $X$, $\lfloor m/3 \rfloor$ of type $Y$ and the remaining $m - 2\lfloor m/3 \rfloor$ of type $Z$, in the order of the $k$-subsets. The first $\ell_N$ variables form $a$, the last $\ell_N$ form $b$ (most significant bit last).
+
+With $k=4$ this gives $n=5$ qubits for $m \le 15$ (4--7-bit $N$), $n=6$ for $16 \le m \le 45$ (8--22 bits) and $n=7$ for $46 \le m \le 105$ (23--52 bits); with $k=3$, $n=5$ up to 15 bits, $n=6$ up to 30 bits and $n=7$ up to 52 bits. The compression is real but it is not free: the sign of a correlator of magnitude $\gamma$ must be resolved, which on hardware costs $O(\gamma^{-2})$ shots per setting; in exact simulation, which is our setting throughout, the three probability vectors are obtained from a single statevector (basis $Z$) and its images under $H^{\otimes n}$ and $(S^\dagger H)^{\otimes n}$, and all $m$ correlators follow by contraction with a precomputed sign tensor.
+
+The ansatz is a hardware-efficient brickwork circuit with one parameter per gate: single-qubit rotation layers alternate with nearest-neighbour two-qubit layers, the gate type cycling through $R_Z, R_{XX}, R_Y, R_{ZZ}, R_X, R_{YY}$ over six consecutive layers, and the pairing of the qubits shifting by one position every two layers (``rotating brickwork''). The number of layers is $L = \lceil 1.5\, n^{\lfloor k/2 \rfloor} \rceil$, i.e.\ $L = \lceil 1.5\,n^2 \rceil$ for $k=4$. In the replicated setup this yields 54 layers and 243 parameters (81 two-qubit gates) for $n=6$ (10--22-bit instances) and 74 layers and 334 parameters (111 two-qubit gates) for $n=7$ (23--39-bit instances); for $k=3$, $L = \lceil 1.5\,n \rceil$, i.e.\ 25 parameters at $n=5$, 42 at $n=6$ and 52 at $n=7$. Table~\ref{tab:sizes} summarizes the circuit sizes. The circuit depth grows as $n^2 \sim m$ for $k=4$, so the qubit saving is paid in depth and in the dimension of the classical search space.
+
+\begin{table}[t]
+\caption{Circuit sizes as a function of the bit length of $N$ ($m=2\ell_N$ variables), from the released code. Parameters are counted on the compiled Qiskit circuit; the DE population is 10 individuals per parameter.}\label{tab:sizes}
+\begin{ruledtabular}
+\begin{tabular}{ccccccc}
+$k$ & bits of $N$ & $m$ & qubits $n$ & layers $L$ & parameters & DE population \\
+\hline
+3 & 4--6   & 8--12  & 4 & 6  & 18  & 180 \\
+3 & 7--15  & 14--30 & 5 & 8  & 25  & 250 \\
+3 & 16--30 & 32--60 & 6 & 9  & 42  & 420 \\
+3 & 31--52 & 62--104 & 7 & 11 & 52 & 520 \\
+4 & 4--7   & 8--14  & 5 & 38 & 115 & 1150 \\
+4 & 8--22  & 16--44 & 6 & 54 & 243 & 2430 \\
+4 & 23--52 & 46--104 & 7 & 74 & 334 & 3340 \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\subsection{Objective function}\label{sec:objective}
+
+For a parameter vector $\theta$ the decoded integers $a(\theta), b(\theta)$ define $D = (a-b)(a+b)$ and the candidate factors $p = \gcd(a-b, N)$, $q = N/p$. The cost actually minimized by the released serial code is
+\begin{align}\label{eq:loss}
+\mathcal{L}(\theta) &= \underbrace{(D \bmod N)^2 + \lambda\bigl[\mathbb{I}(a=b) + \mathbb{I}(D=0)\bigr]}_{\mathcal{L}_{ab}} + \underbrace{2\lambda\, \mathbb{I}(p \in \{1, N\})}_{\mathcal{L}_{pq}} + \nu\, \mathcal{R}(\theta), \\
+\mathcal{R}(\theta) &= \Bigl(\frac{1}{m}\sum_{i=1}^{m} \langle \Pi_i\rangle_\theta^2\Bigr)^2 , \nonumber
+\end{align}
+with $\lambda = N$ and $\nu = 100$. The first term drives the congruence \eqref{eq:dots}; the indicators penalize the trivial solutions $a = b$ and $D = 0$; $\mathcal{L}_{pq}$ penalizes trivial factorizations; the regularization $\mathcal{R}$, inherited from the MaxCut implementation of PCE, discourages saturation of the correlators and is \emph{not} part of the cost described in \cite{Alonso2026}. The \emph{indicator} $\mathcal{L}_{ab} + \mathcal{L}_{pq}$ (the cost without regularization) vanishes if and only if $a^2 \equiv b^2 \pmod N$ with $1 < p < N$, i.e.\ if and only if the run has found a nontrivial factorization; this is the stopping criterion. Section~\ref{sec:consistency} relates Eq.~\eqref{eq:loss} to the expression in the article and to the parallel variant of the code.
+
+\subsection{Differential evolution}
+
+All results use SciPy's \texttt{differential\_evolution} with the configuration fixed in the released code: strategy \texttt{best1exp}, population size 10 times the number of parameters (2430 individuals at $n=6$, 3340 at $n=7$ for $k=4$), dithered mutation factor in $[0.5, 1)$, recombination probability $0.7$, bounds $[0, 2\pi]$ on every angle, Halton initialization, no final polishing, and convergence tolerances \texttt{tol}~$=$~\texttt{atol}~$=0$ so that the only built-in stopping condition is the generation budget (10\,000 generations in \cite{Alonso2026} and in our replication; 3\,000 in the new-instance campaign, Sec.~\ref{sec:newcampaign}). A callback evaluated once per generation stops the run as soon as the best individual has zero indicator (\emph{early stop}); otherwise the run ends at the budget and the best individual is decoded (\emph{end-of-budget decoding}). A run is a \emph{success} if, and only if, the decoded factors satisfy $pq = N$ with $1 < p < N$; the flag written by the code is recomputed from the returned factors. The population is updated immediately in the serial variant and in deferred mode in the parallel one (Sec.~\ref{sec:variants}). One generation costs one cost evaluation per individual---we verified on all 800 released and all 800 replicated records that the recorded number of evaluations equals $10\,|\theta|\,(g+1)$ after $g$ generations---so a $k=4$ run at $n=7$ that exhausts the budget performs $3.3\times 10^7$ exact circuit simulations.
+
+\section{Algorithm implementation}\label{sec:consistency}
+
+Table~\ref{alg:pipeline} summarizes the pipeline as executed, as pseudocode in the style of Algorithms~1--2 of \cite{Curato2026}; the following subsections document the points at which the executed code and the published description differ. All statements about the released implementation refer to the upstream commit identified in Sec.~\ref{sec:environment}.
+
+\begin{table}[t]
+\caption{Algorithm: PCE/DoTS factorization of an odd semiprime $N$ (as executed).}\label{alg:pipeline}
+\begin{algorithmic}[1]
+\Require $N$, compression order $k$, generation budget $G$, seed $s$, variant $\in\{\text{serial},\text{parallel}\}$, penalty $\lambda$
+\State $\ell_N \gets \lceil \log_2 N \rceil$;\quad $m \gets 2\ell_N$ \Comment{$\ell_N$ bits for $a$, $\ell_N$ for $b$}
+\State $n \gets \min\{n : 3\binom{n}{k} \ge m\}$;\quad $L \gets \lceil 1.5\, n^{\lfloor k/2\rfloor} \rceil$
+\State Assign variables $1..m$ to Pauli strings: $\lfloor m/3\rfloor$ of type $X^{\otimes k}$, $\lfloor m/3\rfloor$ of type $Y^{\otimes k}$, the rest $Z^{\otimes k}$, over the $k$-subsets of the $n$ qubits in lexicographic order
+\State Build the sign tensor $d$ ($d_{i,z} = \pm1$ = parity of string $i$ on basis state $z$) and the brickwork ansatz $U(\theta)$ with $L$ layers
+\State Initialize a DE population of $10\,|\theta|$ parameter vectors (Halton sequence, seed $s$)
+\For{generation $g = 1, \dots, G$}
+  \For{each candidate $\theta$ (serial: immediately; parallel: deferred, on $W$ processes)}
+    \State $|\psi\rangle \gets U(\theta)|0\rangle$;\quad $P_Z \gets |\psi|^2$, $P_X \gets |H^{\otimes n}\psi|^2$, $P_Y \gets |(S^\dagger H)^{\otimes n}\psi|^2$ \Comment{exact statevector}
+    \State $\langle \Pi_i \rangle \gets \sum_z d_{i,z} P_{B(i)}(z)$ for $i = 1..m$ \Comment{tensor contraction}
+    \State $x_i \gets (1 + \operatorname{sgn}\langle\Pi_i\rangle)/2$;\quad $a \gets \sum_{i \le \ell_N} 2^{i-1} x_i$;\quad $b \gets \sum_{i > \ell_N} 2^{i-\ell_N-1} x_i$
+    \State $D \gets (a-b)(a+b)$;\quad $p \gets \gcd(a-b, N)$;\quad $q \gets N/p$
+    \State $\mathcal{L}_{\text{ind}} \gets (D \bmod N)^2 + \lambda[\mathbb{I}(a=b) + \mathbb{I}(D=0)] + 2\lambda\,\mathbb{I}(p\in\{1,N\})$ \ (+ $\lambda\,\mathbb{I}((a-b)\bmod N = 0)$ in the parallel variant)
+    \State $\mathcal{L} \gets \mathcal{L}_{\text{ind}} + 100\,\mathcal{R}(\theta)$ (serial) \ or \ $\mathcal{L} \gets \mathcal{L}_{\text{ind}}$ (parallel)
+  \EndFor
+  \State DE update (\texttt{best1exp}, $F \in [0.5,1)$, $CR = 0.7$)
+  \If{$\mathcal{L}_{\text{ind}}(\theta_{\text{best}}) = 0$} \textbf{stop} \Comment{early stop: nontrivial factorization found} \EndIf
+\EndFor
+\State Decode $\theta_{\text{best}}$ as above; \Return $(p, q)$, success $\Leftrightarrow pq = N \wedge 1 < p < N$
+\end{algorithmic}
+\end{table}
+
+\subsection{Factor reconstruction and the effective loss}
+
+The article describes $x_q = \gcd(x_a + x_b, N)$, Eq.~\eqref{eq:paperpq}, whereas the released implementation uses
+\begin{equation}\label{eq:codeq}
+p=\gcd(a-b,N),\qquad q=\frac{N}{\gcd(a-b,N)} .
+\end{equation}
+For this implemented pair, $pq=N$ holds identically, for every $\theta$. The consequence is that the first term of the ``basic'' cost reused in $\mathcal{L}_{pq}$ of \cite{Alonso2026}, the squared Hamming distance $d_H(N, pq)^2$ between the bits of $N$ and those of the product, vanishes identically and plays no role in the optimization; and the three trivial-factor indicators of the article, $\mathbb{I}(p = N) + \mathbb{I}(p = 1) + \mathbb{I}(q = 1)$, fire in pairs ($p=1 \Leftrightarrow q=N$, $p=N \Leftrightarrow q=1$), so that $\mathcal{L}_{pq} \in \{0, 2\lambda\}$ as written in Eq.~\eqref{eq:loss}. The only term that carries information about the congruence is $(D \bmod N)^2$, together with the trivial-solution indicators. We stress that this observation does not by itself invalidate the reported success rates: a run that stops with zero indicator has found $a, b$ with $a^2 \equiv b^2 \pmod N$ and $1 < \gcd(a-b,N) < N$, which is a correct factorization under either rule. It does mean, however, that the cost landscape actually explored is simpler than the one described, and that the ``basic'' contribution advertised as part of the DoTS objective is absent in practice. Our numerical re-implementation writes the cost in the equivalent reduced form; we verified on runs that converge and on runs that exhaust the budget that, seed by seed, it produces the same output records as the original expression.
+
+\subsection{Serial and parallel objective functions}\label{sec:variants}
+
+The released repository contains two variants of the DoTS code: a serial one (\texttt{FAO\_DoTS/PCE}) and a parallel one (\texttt{FAO\_DoTS/PCE\_parallel}) in which the DE population is evaluated by a pool of worker processes. They differ in the objective, not only in the execution model:
+\begin{itemize}
+\item the serial cost includes the regularization $\nu\mathcal{R}$ of Eq.~\eqref{eq:loss} with $\nu=100$; the parallel cost does not;
+\item the current parallel cost adds a fourth indicator, $\lambda\,\mathbb{I}\bigl((a-b) \bmod N = 0\bigr)$, which is the term $\mathbb{I}([x_a - x_b] \bmod N, 0)$ of the article; the serial code and an older parallel loss function kept in the repository (\texttt{loss\_functions\_org.py}) omit it. The article's remaining indicator $\mathbb{I}(x_a, -x_b)$ is implemented in neither, and is in any case unreachable for $a, b \ge 0$ unless $a = b = 0$, which is already penalized;
+\item the serial variant updates the DE population immediately (SciPy default) and its stopping callback tests the indicator of the best individual; the parallel variant uses deferred updates (required for multiprocess evaluation, and making the result independent of the number of workers at fixed seed) and stops when the best total cost is exactly zero, which coincides with the indicator since there is no regularization;
+\item at the end of the budget both variants decode the best individual of the final population.
+\end{itemize}
+As shown in Sec.~\ref{sec:lambda}, the released output records carry the signature of the variant that produced them: an exactly integer final cost for the parallel variant, a small non-integer residual $\nu\mathcal{R} \sim 10^{-3}$--$10^{-2}$ for the serial one. By this criterion the 24-bit records (47 of 47) and one 32-bit record are serial, all other released $k=4$ records are parallel. For the replication we therefore implemented both costs in a single code path selected by a flag, and ran both.
+
+\subsection{Penalty-weight provenance}\label{sec:lambda}
+
+The paper specifies $\lambda = N$. The released output records, however, are not all consistent with it. For a run that ends in a trivial state ($p \in \{1,N\}$) the cost of Eq.~\eqref{eq:loss} is $2\lambda + (D \bmod N)^2$ plus, in the parallel variant, $\lambda$ if $(a-b) \equiv 0$; since $a$ and $b$ are recorded, $(D \bmod N)^2$ can be subtracted from the recorded final cost. The difference is exactly $2N$ in 348 of 348 unsuccessful records at 34, 36 and 39 bits, as expected for $\lambda=N$; but it is exactly $20$ in 115 of 116 unsuccessful records at 26, 30 and 32 bits (final costs between 20 and $1.7\times10^5$, against $2N \ge 8\times 10^7$), which identifies $\lambda = 10$. The two records at these sizes that end with $p = N$ (i.e.\ $a \equiv b$) have cost $20$ rather than $30$, which shows that the $(a-b) \bmod N$ indicator was absent as well, i.e.\ that those runs used the older parallel loss function with a prefactor of 10. We therefore treat $\lambda=10$ at 26--32 bits as a \emph{reconstruction} from the public records rather than an author-confirmed setting, and ran a third configuration (parallel cost, $\lambda=10$, without the $(a-b) \bmod N$ indicator) at the sizes where it applies. The penalty weight has two distinct effects, which we separate in the analysis: during the search, it sets the scale of the trivial-solution barriers relative to $(D \bmod N)^2$, which ranges up to $N^2$; at the end of the budget, it decides which of several candidates with nonzero cost is decoded, and thus whether a factorization is recovered without an early stop.
+
+\subsection{Success flags and encoding edge cases}
+
+We define success strictly as a nontrivial factorization $1<p<N$ recomputed from the returned $(p,q)$. The \texttt{Sol\_Reached} flag written by the released code is set when $pq = N$, which with Eq.~\eqref{eq:codeq} is always the case: it is \texttt{True} in all 800 released records, including the 428 that end in a trivial factorization. The post-processing script released with the code counts a success as \texttt{Sol\_Reached} \emph{and} $p \ne 1$ \emph{and} $q \ne 1$, which coincides with our criterion, so the published fractions are correct as success fractions; the flag itself is uninformative, and in our records it is recomputed. A second edge case concerns the variable-to-string assignment: when $m = 3\binom{n}{k} - 1$ the $Z$ block needs $\binom{n}{k}+1$ strings and only $\binom{n}{k}$ exist; the last variable, the most significant bit of $b$, is silently dropped and $b$ is encoded on $\ell_N - 1$ bits. For $k=4$ this happens at 7, 22 and 52 bits; among the replicated instances it affects only $N = 3\,819\,047$ (22 bits), whose runs explore $b < 2^{21}$. The factorization remains reachable (it suffices that one of the admissible pairs $(a,b)$ has $b < 2^{21}$), and we retained the behaviour unchanged for a faithful replication, logging a warning. With $k = 3$ the condition cannot occur below 52 bits because $m$ is even and $3\binom{n}{3} - 1$ is odd for $n \le 6$.
+
+\begin{table}[t]
+\caption{Summary of implementation differences between the article \cite{Alonso2026} and the released code (upstream commit \texttt{1826113}; see Sec.~\ref{sec:environment}).}\label{tab:consistency}
+\scriptsize\setlength{\tabcolsep}{3pt}
+\begin{ruledtabular}
+\begin{tabular}{lll}
+Aspect & Article description & Released implementation / output evidence \\
+\hline
+Second factor & $\gcd(a+b,N)$ & $N/\gcd(a-b,N)$, so $pq = N$ identically \\
+Hamming term $d_H(N,pq)^2$ & Present in $\mathcal{L}_{pq}$ & Identically zero \\
+Trivial-solution indicators in $\mathcal{L}_{ab}$ & Four & Two (serial), three (parallel) \\
+Regularization $\nu\mathcal{R}$ & Absent & Present in serial variant ($\nu=100$), absent in parallel \\
+Penalty weight & $\lambda=N$ & $\lambda=10$ at 26--32 bits, $\lambda=N$ at 34--39 bits \\
+Code variant & Not specified & Serial at 24 bits (and 1 run at 32), parallel elsewhere \\
+Population update & Not specified & Immediate (serial), deferred (parallel) \\
+Stopping rule & Generation budget & Budget, or zero indicator of the best individual \\
+Success criterion & Nontrivial factorization & \texttt{Sol\_Reached} always true; recomputed from factors \\
+MSB of $b$ at $m = 3\binom{n}{k}-1$ & --- & Dropped (22-bit instance, $k=4$) \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\section{Computational protocol}\label{sec:protocol}
+
+\subsection{Independent simulation and verification}
+
+The released code evaluates each candidate with three Qiskit Aer statevector runs (bases $X$, $Y$, $Z$). For the replication we wrote an exact NumPy statevector simulator of the same ansatz that computes the $Z$-basis state once and applies the single-qubit basis changes in place, returning the three probability vectors without the overhead of circuit binding and transpilation; on the sizes of interest it is 5--9 times faster than Aer (1.9--2.9~ms per evaluation at six qubits and 2.4--2.8~ms at seven on one Magellano core, against 14--19~ms with Aer) and produces identical correlators up to floating-point round-off ($\sim 10^{-16}$). Because the cost depends on the \emph{signs} of the correlators, candidates with any $|\langle \Pi_i\rangle|$ below $10^{-10}$ are re-evaluated with the reference path, so that costs coincide exactly with those of the original evaluation. The simulator was verified against Aer at the level of single evaluations (\texttt{tests/check\_numpy\_backend.py}) and of complete runs: at fixed seed, a run with the NumPy backend and a run with Aer produce the same sequence of generation-best costs and the same output record. The final-cost signatures of our records (integer costs equal to $2\lambda + (D \bmod N)^2$ for unsuccessful parallel runs, $p^2$ for end-of-budget decoded successes, non-integer regularization residuals for serial runs) reproduce those of the released records, and at fixed seed the two parallel configurations ($\lambda = N$ and $\lambda = 10$) follow identical trajectories until a trivial state enters the population, as expected since $\lambda$ only enters through the indicators (at 32 bits, seeds 0--49 give the same two early-stop successes, at generations 4\,696 and 5\,321, in both). Every run is reproducible from $(N, k, \text{variant}, \lambda, \text{budget}, \text{seed})$: the seed initializes SciPy's DE generator and the global NumPy and \texttt{random} generators.
+
+\subsection{Replication of the original benchmark}
+
+The released repository ships output records for 14 semiprimes between 10 and 39 bits produced with $k=4$ (Table~\ref{tab:instances}): 800 runs in total, 40--50 per instance up to 36 bits and 250 at 39 bits, with a summed elapsed time of $1.6\times 10^4$ hours. We ran each instance in three configurations: (i) the serial cost of Eq.~\eqref{eq:loss} with $\lambda=N$; (ii) the parallel cost with $\lambda=N$; (iii) the parallel cost with $\lambda=10$ and without the $(a-b) \bmod N$ indicator, at the three sizes (26, 30, 32 bits) where the released records imply it (Sec.~\ref{sec:lambda}). All configurations use 10\,000 generations as in \cite{Alonso2026}, with 20 independent seeds per instance, raised to 50 at 30 and 32 bits where the published success fractions are small. The completed campaigns comprise 340, 340 and 120 runs respectively (800 in total), for $3.9\times10^3$, $7.6\times10^3$ and $1.7\times10^3$ core-hours. The reference comparison for each size must use the configuration that matches the released records of that size: a comparison of success fractions across configurations is only meaningful once the configuration is held fixed, which is why we report all three.
+
+\begin{table}[t]
+\caption{Semiprimes of the original benchmark \cite{Alonso2026} with released $k=4$ output records, as replicated here, and the configuration inferred for the released records of each size (Sec.~\ref{sec:lambda}).}\label{tab:instances}
+\scriptsize\setlength{\tabcolsep}{3pt}
+\begin{ruledtabular}
+\begin{tabular}{rrrrrrl}
+bits & $N$ & $p$ & $q$ & qubits & parameters & inferred configuration of released records \\
+\hline
+10 & 899 & 29 & 31 & 6 & 243 & parallel (all runs succeed: $\lambda$ immaterial) \\
+12 & 4\,009 & 19 & 211 & 6 & 243 & parallel \\
+14 & 12\,349 & 53 & 233 & 6 & 243 & parallel \\
+16 & 49\,583 & 179 & 277 & 6 & 243 & parallel \\
+18 & 159\,317 & 313 & 509 & 6 & 243 & parallel \\
+20 & 881\,851 & 727 & 1\,213 & 6 & 243 & parallel \\
+22 & 3\,819\,047 & 1\,873 & 2\,039 & 6 & 243 & parallel \\
+24 & 16\,668\,371 & 3\,637 & 4\,583 & 7 & 334 & serial, regularized, single core \\
+26 & 40\,072\,889 & 5\,279 & 7\,591 & 7 & 334 & parallel, $\lambda=10$ \\
+30 & 911\,938\,673 & 29\,483 & 30\,931 & 7 & 334 & parallel, $\lambda=10$ \\
+32 & 2\,956\,694\,171 & 50\,683 & 58\,337 & 7 & 334 & parallel, $\lambda=10$ (one serial run) \\
+34 & 10\,080\,582\,527 & 99\,787 & 101\,021 & 7 & 334 & parallel, $\lambda=N$ \\
+36 & 66\,847\,008\,023 & 257\,093 & 260\,011 & 7 & 334 & parallel, $\lambda=N$ \\
+39 & 446\,718\,216\,403 & 457\,339 & 976\,777 & 7 & 334 & parallel, $\lambda=N$ (50 of 250 runs: 20 individuals/parameter) \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\subsection{New-instance campaign on the annealing benchmark of Curato \emph{et al.}}\label{sec:newcampaign}
+
+To test generalization beyond the published instances we adopted as a whole the instance set of Table~I of \cite{Curato2026}: 40 semiprimes from $N = 15$ (4 bits) to $N = 8\,219\,999 = 251 \times 32\,749$ (23 bits), listed in Table~\ref{tab:curato}. The set was assembled by those authors from earlier annealing and quantum-annealing studies and has two features that make it a useful stress test for PCE/DoTS: 13 of the 40 instances coincide with semiprimes already present in the released test list of \cite{Alonso2026}, providing continuity with the replication; and in 27 of the 40 instances the factors have different bit lengths (e.g.\ $1\,011 = 3 \times 337$, $16\,379 = 11 \times 1\,489$, $131\,069 = 53 \times 2\,473$, $8\,219\,999 = 251 \times 32\,749$), whereas the original PCE benchmark uses balanced RSA-like semiprimes. One instance, $2\,093\,809 = 1\,447^2$, is the square of a prime rather than a product of two distinct primes; it is retained for completeness and flagged. For every instance, \cite{Curato2026} report the optimal success probability of five annealing solvers (SA, SA-CE, SQA-CE, A-PSA, A-PSA-CE) after Bayesian tuning at a fixed budget of 20\,000 Monte Carlo steps per spin, estimated from 100 reads (200--400 for the two largest instances), with the ``CE'' (continuous evaluation) variants counting a success whenever the ground state is visited at any sweep.
+
+The campaign uses $k=3$, the serial cost with $\lambda = N$, a budget of 3\,000 generations and 20 independent seeds per instance: 800 runs, each on a single CPU core, for a total of 22 core-hours. The choice of $k=3$ is deliberate: at these sizes it needs 4--6 qubits and 18--42 parameters (Table~\ref{tab:sizes}) and makes each generation 6--13 times cheaper than with $k=4$; whether the lower compression order costs anything in success probability is one of the questions of the campaign. Success, early stop and end-of-budget decoding are recorded exactly as in the replication campaigns. The two success metrics are not computed at equal cost---generations of differential evolution on one side, Monte Carlo steps per spin on the other---so the comparison with \cite{Curato2026} is a comparison of regimes at the budgets each method's authors considered adequate, complemented by wall-clock time to solution on comparable CPU cores.
+
+\subsection{Computing environment and statistical analysis}\label{sec:environment}
+
+All runs were executed on the Magellano cluster of INFN Pisa (partition \texttt{levante}): Lenovo SR665~V3 nodes with two AMD EPYC~9654 processors (192 cores) and 1.5~TiB of memory, under SLURM. Each run is one array task with one core and 4~GB of memory; the BLAS/OpenMP thread pools are pinned to one thread so that elapsed time measures a single core, and parallel-variant runs use one process per allocated core (4 cores at six qubits, 8 at seven). The software stack is Python~3.13.5, Qiskit~2.6.2, Qiskit Aer~0.18.4, NumPy~2.5.5 and SciPy~1.18.1 (the original runs used Python~3.11.9 and Qiskit~1.2.4 with Aer~0.15.1 on the CESGA Qmio/FinisTerrae infrastructure according to the released job scripts; the code was written for Qiskit~1.2.4 and runs unchanged on 2.x). The code is a fork of the released repository \cite{Alonso2026code} starting from upstream commit \texttt{1826113}; all modifications (lazy HPC imports, NumPy backend, single code path for the two cost variants, seeding, run isolation, SLURM scripts) are public in the fork \cite{Fork2026}, and the result records are available as Supplemental Material.
+
+Per-instance success fractions are reported with 95\% Wilson score intervals. Prespecified between-campaign comparisons (serial vs.\ parallel cost at fixed $N$; $\lambda = N$ vs.\ $\lambda = 10$; replicated vs.\ released fractions) use Fisher's exact test; convergence-time distributions are compared with the Mann--Whitney $U$ test. Time to solution is defined as in \cite{Curato2026}, $\mathrm{TTS}(p_R) = \bar\tau \ln(1-p_R)/\ln(1-p_s)$ with $p_R = 0.99$ and $\bar\tau$ the mean elapsed time per run including unsuccessful runs; its interval follows from the Wilson interval of $p_s$. Early-stop successes are reported separately from factors recovered only by end-of-budget decoding. Nonsignificant tests are not interpreted as evidence of equivalence.
+
+\section{Results}\label{sec:results}
+
+\subsection{Original-benchmark replication: completed evidence}
+
+Table~\ref{tab:replication} and Fig.~\ref{fig:success}(a) compare, for each of the 14 instances, the success fraction of the released records with those of our three campaigns. The published fractions are recomputed from the released records with the strict criterion $1 < p < N$ and coincide with the values in the released results database (1.0 up to 24 bits; 0.925, 0.071, 0.073, 0.02, 0.02 and 0.0 at 26, 30, 32, 34, 36 and 39 bits).
+
+Every per-instance Wilson interval of every campaign overlaps the published one, and no per-instance Fisher test rejects equality (smallest $p = 0.34$, for the serial campaign at 30 bits: 7/50 against 3/42). Up to 24 bits all runs succeed in all configurations; at 26 bits the published 37/40 ($[0.80, 0.97]$) is matched by 19/20 ($[0.76, 0.99]$, serial and parallel with $\lambda=N$) and 17/20 ($[0.64, 0.95]$, $\lambda=10$); at 30 and 32 bits, where the published fractions are 3/42 ($[0.02, 0.19]$) and 3/41 ($[0.03, 0.19]$), we obtain 7/50 ($[0.07, 0.26]$) and 3/50 ($[0.02, 0.16]$) with the serial cost, 4/50 ($[0.03, 0.19]$) and 2/50 ($[0.01, 0.14]$) with the parallel cost and $\lambda=N$, 1/50 ($[0.00, 0.11]$) and 2/50 with the parallel cost and $\lambda=10$, the configuration inferred for the released records; at 34, 36 and 39 bits no run out of 20 per configuration succeeds ($[0.00, 0.16]$), against 1/50, 1/50 ($[0.00, 0.11]$) and 0/250 ($[0.00, 0.02]$) in the released records. The sharp deterioration above 26 bits is therefore reproduced: between 26 and 30 bits the success fraction drops by an order of magnitude at a fixed budget of $3.3\times10^7$ evaluations, in every configuration. Pooled over 30 and 32 bits, the released 6/83 is compatible with each of our campaigns (serial 10/100, $p=0.60$; parallel 6/100, $p=0.77$; $\lambda=10$: 3/100, $p=0.30$).
+
+\begin{table}[t]
+\caption{Replication of the $k=4$ benchmark. Successes/runs with 95\% Wilson intervals; ``e$+$d'' splits successes into early stops and end-of-budget decodings; $\bar\tau$ is the mean elapsed time per run (released records: as recorded; ours: single-core serial, and wall-clock on 4/8 cores for the parallel variants). Wilson 95\% intervals for the fractions below one are given in the text; no per-instance Fisher test rejects equality with the released records (smallest $p = 0.34$).}\label{tab:replication}
+\scriptsize\setlength{\tabcolsep}{3pt}
+\begin{ruledtabular}
+\begin{tabular}{rrcr|rcr|rcr|rcc}
+ & \multicolumn{3}{c|}{Released records \cite{Alonso2026}} & \multicolumn{3}{c|}{Serial, $\lambda=N$} & \multicolumn{3}{c|}{Parallel, $\lambda=N$} & \multicolumn{3}{c}{Parallel, $\lambda=10$} \\
+bits & ok/runs & e$+$d & $\bar\tau$ & ok/runs & e$+$d & $\bar\tau$ & ok/runs & e$+$d & $\bar\tau$ & ok/runs & e$+$d & $\bar\tau$ \\
+\hline
+10 & 40/40 & 40+0 & 3.4 s & 20/20 & 20+0 & 16 s & 20/20 & 20+0 & 8 s & & & \\
+12 & 40/40 & 40+0 & 3.7 s & 20/20 & 20+0 & 17 s & 20/20 & 20+0 & 6 s & & & \\
+14 & 40/40 & 40+0 & 6.2 s & 20/20 & 20+0 & 22 s & 20/20 & 20+0 & 11 s & & & \\
+16 & 40/40 & 40+0 & 22 s & 20/20 & 20+0 & 60 s & 20/20 & 20+0 & 23 s & & & \\
+18 & 40/40 & 40+0 & 75 s & 20/20 & 20+0 & 3.6 min & 20/20 & 20+0 & 92 s & & & \\
+20 & 40/40 & 40+0 & 5.2 min & 20/20 & 20+0 & 14 min & 20/20 & 20+0 & 6.7 min & & & \\
+22 & 40/40 & 40+0 & 21 min & 20/20 & 20+0 & 49 min & 20/20 & 20+0 & 29 min & & & \\
+24 & 47/47 & 47+0 & 17.5 h & 20/20 & 19+1 & 6.2 h & 20/20 & 20+0 & 67 min & & & \\
+26 & 37/40 & 37+0 & 3.9 h & 19/20 & 17+2 & 12.3 h & 19/20 & 17+2 & 3.1 h & 17/20 & 17+0 & 64 min \\
+30 & 3/42 & 3+0 & 7.5 h & 7/50 & 3+4 & 22 h & 4/50 & 0+4 & 5.6 h & 1/50 & 1+0 & 2.0 h \\
+32 & 3/41 & 3+0 & 7.5 h & 3/50 & 2+1 & 21 h & 2/50 & 2+0 & 4.7 h & 2/50 & 2+0 & 2.0 h \\
+34 & 1/50 & 0+1 & 26 h & 0/20 & 0+0 & 22 h & 0/20 & 0+0 & 5.5 h & & & \\
+36 & 1/50 & 0+1 & 26 h & 0/20 & 0+0 & 22 h & 0/20 & 0+0 & 5.7 h & & & \\
+39 & 0/250 & 0+0 & 48 h & 0/20 & 0+0 & 23 h & 0/20 & 0+0 & 6.0 h & & & \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\subsection{Convergence and unsuccessful runs}
+
+Up to 22 bits every run stops early, and the number of generations to convergence grows roughly geometrically with the size: median 1 generation up to 14 bits, 5--7 at 16 bits, 16--38 at 18, $\sim$150 at 20, $\sim$450--550 at 22 and $\sim$2\,000 at 24 bits (both released and replicated records agree on these medians, with maxima of 2\,000--3\,000 generations at 22 bits and $\sim$7\,400 at 24). At 26 bits the median is already $\sim$5\,000 of the 10\,000 available, and at 30--32 bits the few early stops occur between 600 and 7\,900 generations with no visible concentration: at these sizes convergence within the budget is a rare event rather than the tail of a distribution. Every unsuccessful run ends in a trivial state, $p \in \{1, N\}$: there are no runs that end on a nontrivial but wrong factorization, which is impossible by construction of Eq.~\eqref{eq:codeq}. The final indicator of the unsuccessful runs is $2\lambda + (D \bmod N)^2$ with small residues $(D \bmod N)^2$ (from 0 to $\sim 10^5$ at 26--32 bits with $\lambda=10$): the optimizer sits on near-solutions of the congruence that are trivial as factorizations.
+
+A second mechanism of success exists besides convergence. When the budget is exhausted, the best individual is decoded and the returned $p = \gcd(a-b, N)$ may be a nontrivial factor even though the indicator is not zero; in every such case we observed, the recorded final cost equals $p^2$, i.e.\ $D \bmod N = p$ ($a^2 - b^2 \equiv p$ rather than 0). Both published successes above 32 bits are of this kind (cost $99\,787^2$ at 34 bits and $260\,011^2$ at 36 bits, after the full 10\,000 generations), and so are 9 of the 189 successes of our serial campaign (1 at 24 bits, 2 at 26, 4 at 30, 1 at 32) and 6 of 185 in the parallel one (2 at 26, 4 at 30; at 30 bits \emph{all} four successes are decodings). With $\lambda = 10$ no decoded success occurred in 120 runs. Decoded successes are genuine factorizations, but they are not evidence that the optimizer reached the ground state of the cost; we report them separately throughout.
+
+The released records also show an anomaly that is not a property of the instances: at 24 bits the time per generation is 64--77~s (median 75~s, 22~ms per evaluation), whereas the neighbouring 26--32-bit records, with the same seven-qubit circuit of 334 parameters, take 2.7--2.9~s per generation (0.8~ms per evaluation) and the 34--39-bit records 9--14~s. As a result the published 24-bit runs took 17.5~h on average (up to 42~h for at most 2\,143 generations), longer than the 26-bit runs and than the 30--32-bit runs that exhausted the budget. The same 79~s per generation appears in exactly one 32-bit record, which shares with the 24-bit ones the non-integer final cost of the serial variant. The per-evaluation cost of 22~ms matches a single process running Aer at seven qubits (18.6--19.1~ms in our micro-benchmark), while 0.8~ms is only attainable with the population evaluated over many cores. Our hypothesis, pending clarification from the original authors, is that the 24-bit instance was run with the serial code on one core and the others with the parallel code; our own campaigns show flat per-generation times across sizes within a configuration (7.7--8.7~s on one core for seven qubits; 2.0--2.1~s wall-clock on 8 cores).
+
+\subsection{Effect of penalty weight and decoding}
+
+At 26 bits the three configurations are statistically indistinguishable (19, 19 and 17 successes out of 20, all pairwise $p \ge 0.6$), as are the serial and parallel costs at 30 and 32 bits (7 vs.\ 4 and 3 vs.\ 2 out of 50). The penalty weight acts where the theory of Sec.~\ref{sec:lambda} predicts. During the search, $\lambda = 10$ versus $\lambda = N$ does not change the early-stop successes at fixed seed (the two 32-bit early stops are the same two seeds in both parallel campaigns), and the pooled early-stop counts at 30--32 bits are 2/100 ($\lambda=N$) against 3/100 ($\lambda=10$). At the end of the budget, the difference is systematic: with $\lambda = N$, trivial states cost at least $2N \sim 10^9$ and any nontrivial near-solution with $D \bmod N = p$ (cost $p^2 \sim N$) wins the final decoding, which produced the four decoded successes at 30 bits; with $\lambda = 10$ a trivial state with a tiny residue costs $\sim 20$ and is preferred, so no decoded success occurs. The published 1/50 successes at 34 and 36 bits ($\lambda=N$) are of the decoded type, whereas the published 3/42 and 3/41 at 30--32 bits ($\lambda=10$) are early stops; with $\lambda=10$ our best estimate at 30 bits (1/50, [0.00, 0.11]) is lower than, but compatible with, the published 3/42 ($p = 0.33$). Between the serial and $\lambda=10$ parallel configurations the pooled 30--32-bit difference (10/100 vs.\ 3/100, $p = 0.08$) is suggestive but not significant, and it is driven by the four decoded successes.
+
+\subsection{Budget and scaling with $k=3$ on the released test list}\label{sec:k3budget}
+
+Before the new-instance campaign we ran the full released test list of \cite{Alonso2026} (28 balanced semiprimes from 10 to 38 bits, Table~\ref{tab:k3budget}) with $k=3$, the serial cost and 10 seeds per instance, at two generation budgets, 300 and 3\,000; these 470 runs were executed with the Aer backend before the NumPy simulator was available and follow the same trajectories (Sec.~\ref{sec:newresults}), so that only their elapsed times, 6--10 times longer, are not comparable with the rest of the paper. With 3\,000 generations every seed succeeds up to 21 bits; the success fraction then falls to 5/10 at 22--23 bits, 4/10 at 24, 2/10 at 25, 1/10 at 26--27 and 0/10 from 29 bits on, where every run exhausts the budget. With 300 generations the transition occurs 3--4 bits earlier (10/10 up to 18 bits, 6/10 at 19, 3/10 at 20, 2/10 at 21, $\le 1/10$ beyond). Expressed as time to solution at $p_R = 0.99$, the two budgets give parallel lines on a logarithmic scale: a least-squares fit of $\log_{10}\mathrm{TTS}_{99}$ against the bit length over the instances with at least one success above 15 bits gives slopes of $0.34$ per bit for the 3\,000-generation budget (12 points, 15--27 bits) and $0.38$ per bit for the 300-generation budget (8 points, 15--23 bits), i.e.\ a factor of $2.2$--$2.4$ per bit, or $\sim 2.5\times10^3$--$7\times10^3$ per 10 bits. Raising the budget tenfold shifts the curve by about three bits but does not change its slope. This is consistent with the picture of Sec.~\ref{sec:newresults}: at the sizes where $k=3$ and $k=4$ can both be afforded, $k=3$ with 3\,000 generations reaches the same success fractions as $k=4$ with 10\,000 (10/10 and 5/10 at 20 and 22 bits here, 20/20 and 12/20 in Table~\ref{tab:curato}, 20/20 and 20/20 in Table~\ref{tab:replication}) at a per-generation cost 6--13 times smaller, and the $k=4$ advantage of \cite{Alonso2026} appears only above 24 bits, where $k=3$ runs out of budget. We did not attempt $k=3$ with $10^4$ generations above 24 bits.
+
+\begin{table}[t]
+\caption{$k=3$ budget campaign on the 28 semiprimes of the released test list of \cite{Alonso2026} (serial cost, $\lambda=N$, 10 seeds, Aer backend). Success fractions at 300 and 3\,000 generations; $\bar\tau$ and TTS$_{99}$ (with the interval implied by the Wilson interval of $p_s$) for 3\,000 generations. For 10--18 bits every run stops before generation 300, so the two budgets coincide.}\label{tab:k3budget}
+\footnotesize
+\begin{ruledtabular}
+\begin{tabular}{rrcccc}
+bits & $N$ & $p_s$ (300 gen.) & $p_s$ (3\,000 gen.) & $\bar\tau$ (3\,000) & TTS$_{99}$ (3\,000) [95\% interval] \\
+\hline
+10 & 899 & 10/10 & 10/10 & 8 s & 8 s \\
+11 & 1\,769 & 10/10 & 10/10 & 11 s & 11 s \\
+12 & 4\,009 & 10/10 & 10/10 & 24 s & 24 s \\
+13 & 5\,723 & 10/10 & 10/10 & 17 s & 17 s \\
+14 & 15\,853 & 10/10 & 10/10 & 50 s & 50 s \\
+15 & 21\,733 & 10/10 & 10/10 & 60 s & 60 s \\
+16 & 49\,583 & 10/10 & 10/10 & 2 min & 2 min \\
+17 & 94\,037 & 10/10 & 10/10 & 2 min & 2 min \\
+18 & 159\,317 & 10/10 & 10/10 & 5 min & 5 min \\
+19 & 374\,599 & 6/10 & 10/10 & 17 min & 17 min [17 min, 62 min] \\
+20 & 881\,851 & 3/10 & 10/10 & 28 min & 28 min [28 min, 100 min] \\
+21 & 1\,794\,953 & 2/10 & 10/10 & 46 min & 46 min [46 min, 2.8 h] \\
+22 & 3\,819\,047 & 0/10 & 5/10 & 99 min & 11.0 h [5.3 h, 28 h] \\
+23 & 6\,187\,267 & 1/10 & 5/10 & 103 min & 11.5 h [5.5 h, 29 h] \\
+24 & 16\,668\,371 & 0/10 & 4/10 & 105 min & 15.8 h [7.0 h, 44 h] \\
+25 & 17\,140\,121 & 0/10 & 2/10 & 108 min & 37 h [12 h, 6 d] \\
+26 & 40\,072\,889 & 0/10 & 1/10 & 116 min & 4 d [17 h, 21 d] \\
+27 & 104\,250\,163 & 0/10 & 1/10 & 116 min & 4 d [17 h, 21 d] \\
+29 & 293\,222\,843 & 0/10 & 0/10 & 114 min & $\infty$ [27 h, $\infty$) \\
+30 & 911\,938\,673 & 0/10 & 0/10 & 110 min & $\infty$ [26 h, $\infty$) \\
+31--38 & $1.3\times10^9$--$1.5\times10^{11}$ (8 instances) & 0/10 & 0/10 & 2.6--2.7 h & $\infty$ [38 h, $\infty$) \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\subsection{Generalization across unseen instances}\label{sec:newresults}
+
+Table~\ref{tab:curato} and Fig.~\ref{fig:success}(b) report the outcome of the new-instance campaign next to the optimal success probability of the two best annealing solvers of \cite{Curato2026}. The whole campaign (800 runs) took 22 single-core hours.
+
+\begin{figure}[t]
+\includegraphics[width=\textwidth]{figures/fig_success.pdf}
+\caption{Success fractions with 95\% Wilson intervals. (a) Replication of the $k=4$ benchmark: released records of \cite{Alonso2026} and our three campaigns (serial $\lambda=N$; parallel $\lambda=N$; parallel $\lambda=10$ at 26--32 bits), 20--50 runs per point; points are offset horizontally for readability. (b) New-instance campaign on the 40 semiprimes of \cite{Curato2026} ($k=3$, 3\,000 generations, 20 seeds): PCE/DoTS counting all successes and counting early stops only, against the best optimal $p_s$ of the annealing solvers of \cite{Curato2026} (maximum over SQA-CE and A-PSA-CE); one point per instance, labelled where the instances of equal bit length differ.}\label{fig:success}
+\end{figure}
+
+For all 31 instances up to 19 bits, PCE/DoTS with $k=3$ found a nontrivial factorization in every one of the 20 seeds by early stop, in 2~s (4--13 bits), 5--8~s (14--15 bits), 18--48~s (16--17 bits) and 0.6--3~min (18--19 bits) of single-core time, independently of whether the factors are balanced: $1\,011 = 3\times337$, $16\,379 = 11\times1\,489$ and $131\,069 = 53\times2\,473$ are no harder than their balanced neighbours. At the same sizes the best tuned annealing solver of \cite{Curato2026} drops below $p_s = 0.6$ at 12 bits ($4\,009$, $4\,087$), to $p_s \le 0.16$ at 15 bits and to $p_s \le 0.06$ at 17--19 bits, with the exception of $59\,989$ ($p_s = 0.97$). From 12 bits upward the Wilson interval of PCE lies entirely above the best annealing value for every instance except $59\,989$ ($p_s=0.97$ for A-PSA-CE), where the two are compatible.
+
+At 20--23 bits the picture changes in two ways. First, the success fraction drops on two instances: $2\,093\,809 = 1\,447^2$ (14/20, [0.48, 0.85]) and $3\,819\,047$ (12/20, [0.39, 0.78]); the 8 and 6 unsuccessful runs end in trivial states with residues $(D \bmod N)^2 \le 10^4$ after the full 3\,000 generations, i.e.\ they are near-solutions of the congruence, as in the replication. Second, end-of-budget decoding becomes the dominant mechanism: of the 20 successes at $8\,219\,999$, only 5 are early stops and 15 are decodings of a non-converged best individual with $D \bmod N = p$; at $1\,048\,561$ and $1\,794\,953$ 5 of 20 successes are decodings, at $2\,093\,809$ 6 of 14, at $3\,819\,047$ 4 of 12. Counting early stops only, the success fractions at 20, 21, 22 and 23 bits are 15--18/20, 8--15/20, 8/20 and 5/20. The two instances singled out as anomalous in \cite{Curato2026}---$59\,989$ with $p_s \approx 0.97$ and $8\,219\,999$ with $p_s \approx 0.15$--$0.20$ against $\le 0.02$ for their neighbours---are not special for DoTS: $59\,989$ behaves like the other 16-bit instances, and $8\,219\,999$, strongly unbalanced, has a higher success fraction than the balanced 21--22-bit instances but, as just noted, mostly by decoding. This is consistent with the two methods exploring different landscapes: the QUBO of $(N-pq)^2$, whose difficulty depends on the bit-length split and on the magnitude of the couplings (up to $10^{13}$ at 23 bits \cite{Curato2026}), and the DoTS indicator, which depends only on the residues of $a^2 - b^2$ modulo $N$.
+
+The 13 instances shared with the released test list of \cite{Alonso2026} had also been run in the $k=3$ budget campaign of Sec.~\ref{sec:k3budget} with seeds 0--9 and the Aer backend; for the 130 shared $(N, \text{seed})$ pairs the two campaigns return the same factors after the same number of generations and evaluations (128 pairs identical; the remaining 2 are 300-generation runs that had stopped at the budget and, with 3\,000 generations, continue on the same trajectory to an early stop at generations 432 and 518), with the NumPy backend 6--10 times faster.
+
+\begin{table}[t]
+\caption{New-instance campaign on the 40 semiprimes of Table~I of \cite{Curato2026} ($k=3$, DE, 3\,000 generations, 20 seeds, $\lambda = N$, serial cost). $p_s$: successes over seeds with 95\% Wilson interval; e$+$d: early stops $+$ end-of-budget decodings; $g$: median generations to early stop; $\bar\tau$: mean single-core elapsed time per run; TTS$_{99}$: time to solution at $p_R = 0.99$. The last two columns are the optimal $p_s$ of the SQA-CE and A-PSA-CE solvers of \cite{Curato2026} (maximum over the two Bayesian optimizers; 100 reads unless noted). ``u'' marks instances with factors of different bit length.}\label{tab:curato}
+\begin{ruledtabular}
+\begin{tabular}{rrlcrcrrrcc}
+bits & $N$ & $p \times q$ & & $p_s$ (PCE) & e$+$d & $g$ & $\bar\tau$ & TTS$_{99}$ & SQA-CE & A-PSA-CE \\
+\hline
+4 & 15 & $3\times5$ & u & 20/20 & 20+0 & 1 & 2 s & 2 s & 1.00 & 1.00 \\
+5 & 21 & $3\times7$ & u & 20/20 & 20+0 & 1 & 2 s & 2 s & 1.00 & 1.00 \\
+6 & 35 & $5\times7$ &   & 20/20 & 20+0 & 1 & 2 s & 2 s & 1.00 & 1.00 \\
+6 & 57 & $3\times19$ & u & 20/20 & 20+0 & 1 & 2 s & 2 s & 1.00 & 1.00 \\
+7 & 77 & $7\times11$ & u & 20/20 & 20+0 & 1 & 3 s & 3 s & 1.00 & 1.00 \\
+7 & 123 & $3\times41$ & u & 20/20 & 20+0 & 1 & 3 s & 3 s & 1.00 & 1.00 \\
+8 & 143 & $11\times13$ &  & 20/20 & 20+0 & 1 & 2 s & 2 s & 1.00 & 1.00 \\
+8 & 253 & $11\times23$ & u & 20/20 & 20+0 & 1 & 2 s & 2 s & 1.00 & 1.00 \\
+9 & 451 & $11\times41$ & u & 20/20 & 20+0 & 1 & 2 s & 2 s & 1.00 & 0.94 \\
+9 & 511 & $7\times73$ & u & 20/20 & 20+0 & 1 & 4 s & 4 s & 1.00 & 1.00 \\
+10 & 899 & $29\times31$ &  & 20/20 & 20+0 & 1 & 4 s & 4 s & 1.00 & 1.00 \\
+10 & 1\,011 & $3\times337$ & u & 20/20 & 20+0 & 1.5 & 3 s & 3 s & 1.00 & 1.00 \\
+11 & 1\,769 & $29\times61$ & u & 20/20 & 20+0 & 3 & 4 s & 4 s & 1.00 & 1.00 \\
+11 & 2\,047 & $23\times89$ & u & 20/20 & 20+0 & 3 & 2 s & 2 s & 1.00 & 0.85 \\
+12 & 4\,009 & $19\times211$ & u & 20/20 & 20+0 & 8 & 3 s & 3 s & 0.55 & 0.49 \\
+12 & 4\,087 & $61\times67$ & u & 20/20 & 20+0 & 7 & 2 s & 2 s & 0.50 & 0.38 \\
+13 & 5\,723 & $59\times97$ & u & 20/20 & 20+0 & 6.5 & 4 s & 4 s & 0.37 & 0.28 \\
+13 & 8\,189 & $19\times431$ & u & 20/20 & 20+0 & 8 & 4 s & 4 s & 0.39 & 0.54 \\
+14 & 15\,853 & $83\times191$ & u & 20/20 & 20+0 & 23 & 6 s & 6 s & 0.31 & 0.39 \\
+14 & 16\,379 & $11\times1\,489$ & u & 20/20 & 20+0 & 23 & 5 s & 5 s & 0.42 & 0.18 \\
+15 & 21\,733 & $103\times211$ & u & 20/20 & 20+0 & 46 & 7 s & 7 s & 0.09 & 0.16 \\
+15 & 32\,743 & $137\times239$ &  & 20/20 & 20+0 & 29 & 8 s & 8 s & 0.04 & 0.05 \\
+16 & 49\,583 & $179\times277$ & u & 20/20 & 20+0 & 49 & 18 s & 18 s & 0.02 & 0.02 \\
+16 & 59\,989 & $239\times251$ &  & 20/20 & 20+0 & 57 & 20 s & 20 s & 0.88 & 0.97 \\
+16 & 65\,509 & $109\times601$ & u & 20/20 & 20+0 & 80 & 31 s & 31 s & 0.02 & 0.02 \\
+17 & 94\,037 & $271\times347$ &  & 20/20 & 20+0 & 71 & 21 s & 21 s & 0.03 & 0.06 \\
+17 & 131\,069 & $53\times2\,473$ & u & 20/20 & 20+0 & 117 & 48 s & 48 s & 0.01 & 0.01 \\
+18 & 159\,317 & $313\times509$ &  & 20/20 & 20+0 & 116 & 37 s & 37 s & 0.09 & 0.14 \\
+18 & 262\,099 & $349\times751$ & u & 20/20 & 20+0 & 191 & 71 s & 71 s & 0.05 & 0.05 \\
+19 & 374\,599 & $521\times719$ &  & 20/20 & 20+0 & 390 & 2.0 min & 2.0 min & 0.01 & 0.01 \\
+19 & 376\,289 & $571\times659$ &  & 20/20 & 20+0 & 499 & 3 min & 3 min & 0.01 & 0.02 \\
+19 & 524\,281 & $269\times1\,949$ & u & 20/20 & 19+1 & 533 & 3 min & 3 min & 0.01 & 0.01 \\
+20 & 881\,851 & $727\times1\,213$ & u & 19/20 [0.76,0.99] & 18+1 & 391 & 3 min & 4 min & 0.01 & 0.01 \\
+20 & 1\,005\,973 & $997\times1\,009$ &  & 20/20 & 18+2 & 993 & 5 min & 5 min & 0.02 & 0.02 \\
+20 & 1\,028\,171 & $1\,009\times1\,019$ &  & 20/20 & 18+2 & 1026 & 5 min & 5 min & 0.14 & 0.13 \\
+20 & 1\,048\,561 & $911\times1\,151$ & u & 20/20 & 15+5 & 1304 & 7 min & 7 min & 0.01 & 0.02 \\
+21 & 1\,794\,953 & $907\times1\,979$ & u & 20/20 & 15+5 & 1325 & 6 min & 6 min & 0.01 & 0.01 \\
+21 & 2\,093\,809 & $1\,447^2$ &  & 14/20 [0.48,0.85] & 8+6 & 2766 & 9 min & 33 min & 0.01 & 0.01$^{(200)}$ \\
+22 & 3\,819\,047 & $1\,873\times2\,039$ &  & 12/20 [0.39,0.78] & 8+4 & 2675 & 10 min & 48 min & 0.01 & 0.02 \\
+23 & 8\,219\,999 & $251\times32\,749$ & u & 20/20 & 5+15 & 3000 & 10 min & 10 min & 0.20 & 0.12$^{(400)}$ \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\section{Discussion}\label{sec:discussion}
+
+\paragraph{Three levels of reproducibility.} The study distinguishes (i) \emph{numerical} reproducibility---given the released code, the same seed yields the same record, which we confirmed and extended to an independent simulator; (ii) \emph{consistency} between the executed code and the stated mathematical formulation, where we found the differences of Table~\ref{tab:consistency}: a factor-reconstruction rule that makes the Hamming term vanish, a regularization absent from the article, a missing indicator, and two objective variants; and (iii) \emph{recoverability} of the experimental configuration behind each published number, which for the 26--32-bit records required inferring the penalty weight from final costs, and for the 24-bit records the code variant from timing and cost signatures. Only the third level affected the success fractions themselves; the first two affect the interpretation of what was optimized. Once the configuration is matched size by size, the published success fractions are reproduced within statistical uncertainty at every size, including the collapse from $\sim 0.9$ at 26 bits to $\lesssim 0.1$ at 30--32 bits and to zero within our sample at 34--39 bits.
+
+\paragraph{Penalty weight: search versus decoding.} The replication separates two effects that the published numbers conflate. The optimizer's ability to reach the ground state of the cost---an early stop---is insensitive to $\lambda$, because $\lambda$ enters only through indicator functions that are inactive along most of the trajectory. What $\lambda$ controls is the end-of-budget decoding: with $\lambda = N$ a near-solution of the congruence with $D \bmod N = p$ is preferred to a trivial state and yields a correct factor without convergence; with $\lambda = 10$ it is not. All successes above 32 bits in the published records, and all four parallel-variant successes at 30 bits in ours, are of the decoded kind. A benchmark of PCE as an \emph{optimizer} should therefore count early stops; a benchmark of the \emph{pipeline} may count decodings, but must say so, because the decoded success fraction depends on a choice ($\lambda$, and the decision to decode the best individual at all) that is external to the optimization.
+
+\paragraph{Generalization.} On the instance set of \cite{Curato2026}, PCE/DoTS with $k=3$ and an untuned DE configuration succeeds in every run up to 19 bits and in 12--20 of 20 runs at 20--23 bits, with no visible sensitivity to the bit-length split of the factors. In success probability the comparison with the tuned annealers of \cite{Curato2026} is favourable to PCE on every instance from 12 bits upward, with one instance ($59\,989$) where the two are compatible. In time to solution it is not: the annealing TTS reported in Figs.~5 and 10 of \cite{Curato2026} is of the order of $10^{-1}$~s at 16 bits and 1--10~s at 23 bits for SQA-CE and A-PSA on a Xeon Gold 6242, against 20~s and 10~min of single-core time for PCE on an EPYC 9654; where the annealers' $p_s$ is $\sim 0.01$ their TTS$_{99}$ is $\sim 460$ times their run time, i.e.\ tens of seconds to minutes, comparable to PCE's. What distinguishes the two is therefore not speed but the shape of the success curve: a single PCE run succeeds with probability close to one up to 19 bits, whereas the annealers succeed rarely and rely on repetition. Two caveats apply. First, the budgets are not normalized: 20\,000 Monte Carlo steps per spin on a 134-spin Ising model is a modest budget, and the annealing success probabilities of \cite{Curato2026} are optimal \emph{at that budget}, not asymptotic; our 3\,000-generation runs evaluate up to $1.3\times 10^6$ circuits. Second, 20 seeds give Wilson intervals of width $\gtrsim 0.16$ at $p_s = 1$, so equality with the annealers at the easy sizes cannot be excluded, only superiority at the hard ones; and at 20--23 bits most PCE successes are decodings, so the early-stop success fraction of PCE as an optimizer at 23 bits (5/20) is of the same order as the best annealing value (0.20).
+
+\paragraph{Limitations.} Sample sizes are limited where successes are rare (above 26 bits in the replication), so differences between configurations at those sizes are reported as estimates with intervals rather than as tests. The optimization budget was fixed to that of the original work; we did not tune DE, nor the population size, nor $k$. All circuits are simulated exactly: the sign-decoding rule hides a measurement cost that exact simulation does not pay. We make no claim of quantum advantage; the question addressed is whether the published classical-simulation results are reproducible and how they generalize.
+
+\paragraph{Cost on quantum hardware.} An implementation on a real device would have to resolve the signs of $m$ correlators of weight $k$ at each of $10^6$--$10^7$ cost evaluations. Resolving a correlator of magnitude $\gamma$ with fixed confidence requires $O(\gamma^{-2})$ shots per basis \cite{Bosco2026}. We re-simulated the final parameters of every successful $k=4$ run of the serial campaign and computed the number of shots per basis $S$ needed to read all $m$ signs correctly with probability 0.9 (Gaussian approximation, noiseless): the smallest correlator at the solution has median magnitude $10^{-3}$--$7\times10^{-3}$, and $S$ ranges from a median of $4.5\times10^4$--$2.9\times10^5$ at 10--22 bits to $5\times10^5$--$2.4\times10^6$ at 24--32 bits, with individual runs up to $2\times10^{10}$. Reading out the final state alone would cost $3S \approx 10^5$--$10^7$ shots; driving the whole optimization at this per-evaluation cost, $3 S \cdot n_{\text{eval}}$, would cost $3.5\times10^9$ shots at 10 bits (8 days at 5\,000 shots/s), $2.7\times10^{11}$ at 20 bits (1.7 years), and $2\times10^{14}$ at 32 bits ($\sim 10^3$ years), as lower bounds that ignore noise (a two-qubit error rate of $10^{-3}$ on the 81--111 entangling gates reduces the circuit fidelity to 0.9 and raises $S$ by a further factor 2--4) and the fact that correlators along the trajectory are typically smaller than at the solution. On a 6--7-qubit circuit of depth 54--74 this is a cost in measurement time, not in qubits, and it is the reason why the qubit count alone is a misleading measure of the resources of PCE.
+
+\section{Conclusions}\label{sec:conclusions}
+
+We have independently re-implemented and re-run the PCE/DoTS factorization benchmark of Alonso \emph{et al.}\ \cite{Alonso2026} on classical HPC resources. The published success fractions for 14 semiprimes between 10 and 39 bits are reproduced within statistical uncertainty at every size, provided the configuration of each published size is matched: the released implementation differs from the published description in the factor-reconstruction rule, in the presence of a regularization term, in the number of penalty indicators, and in the penalty weight used for the 26--32-bit instances ($\lambda=10$ instead of $N$). None of these differences invalidates the published factorizations, but all of them are needed to reproduce the published numbers, and we document them so that future comparisons can state precisely which objective was optimized. We also identify two distinct success mechanisms, convergence and end-of-budget decoding, and show that the published successes above 32 bits and part of ours at 26--32 bits are of the second kind. On the 40 unseen semiprimes of the annealing benchmark of Curato \emph{et al.}\ \cite{Curato2026}, PCE/DoTS with three-body correlators and an untuned differential-evolution configuration factorized every instance up to 19 bits in all 20 runs and the 20--23-bit instances in 12--20 runs of 20, including strongly unbalanced instances, with success probabilities above those reported for tuned simulated quantum annealing and multistart simulated annealing at 12--23 bits, at a total cost of 22 core-hours; at 23 bits, however, three quarters of the successes are decodings rather than convergences. These results concern exact classical simulation of 4--7 qubits with budgets of $10^6$--$10^7$ circuit evaluations; they say nothing about asymptotic scaling or cryptographically relevant sizes, and they should be read together with the measurement cost---$10^{9}$ to $10^{14}$ shots per run---that a hardware implementation would incur. A natural follow-up is to repeat the benchmark with the efficiently simulable PCE realizations of Bosco \emph{et al.}\ \cite{Bosco2026}, in which the same sign-decoding pipeline is driven by matchgate or IQP circuits whose correlators are computable in polynomial time, so that the role of the circuit family can be separated from that of the encoding and of the optimizer.
+
+\section*{ACKNOWLEDGMENTS}
+This research used classical computing resources provided by INFN Pisa. We would like to
+thank all the people involved within Cyberlab team, in particular Alberto Crippa and Scarongella
+Francesco, for their support and useful discussions on linkages between security topics and quantum
+threat arguments. We would like to thank Davide Corbelletto, lead of the Quantum Competence
+Center team in Intesa Sanpaolo, for its mentorship on quantum computing arguments.
+The authors declare that the research was conducted in the absence of any commercial or financial
+relationships that could be construed as a potential conflict of interest.
+The views and opinions expressed are those of the contributors and do not necessarily reflect the
+views of Intesa Sanpaolo, its affiliates, or its employees.
+
+\section*{Data and code availability}
+The fork of the released code used for all runs, including the NumPy simulator, the single-path implementation of the serial and parallel objectives, the SLURM scripts and the instance lists, is available at \cite{Fork2026}. The complete output records of the 800 replication runs and of the 800 new-instance runs (one JSON record and one per-generation cost trace per run), together with the analysis scripts that produce every number in this paper, are provided as Supplemental Material. The original code and records of \cite{Alonso2026} are available at \cite{Alonso2026code}.
+
+\begin{thebibliography}{9}
+\bibitem{Alonso2026} F. Alonso, C. Sampr\'on, J. Veiga, and A. G\'omez, ``Can PCE solve the factorisation problem via optimisation with few qubits?'', arXiv:2607.23727v2 [quant-ph] (2026), \url{https://arxiv.org/abs/2607.23727}.
+\bibitem{Alonso2026code} C. Sampr\'on \emph{et al.}, \emph{CESGA-Quantum-Spain-PCE-Factorisation}, \url{https://github.com/csampron/CESGA-Quantum-Spain-PCE-Factorisation}, commit \texttt{1826113} (2026).
+\bibitem{Fork2026} R. Cappuccio \emph{et al.}, \emph{factorization}: PCE/DoTS replication code, instance lists and SLURM scripts, \url{https://github.com/rcapp2506/factorization}, tag \texttt{paper-v1} (2026). \todo{create the tag after the final commit}
+\bibitem{Curato2026} G. Curato, M. Ponzi, E. Chiatello, and R. Giorgetti, ``Benchmark study of simulated quantum annealing and asynchronous parallel simulated annealing for quadratic unconstrained binary optimization-based semiprime factorization'', \emph{APS Open Sci.} \textbf{1}, 000067 (2026), \url{https://doi.org/10.1103/hj46-qw5t}.
+\bibitem{Bosco2026} D. Lizzio Bosco, G. Matos, C.-Y. Liu, F. Rapp, F. Finger, E. Rinaldi, and K. Meichanetzidis, ``Efficiently Simulable Pauli Correlation Encoding'', arXiv:2607.20409 [quant-ph] (2026).
+\end{thebibliography}
+\end{document}

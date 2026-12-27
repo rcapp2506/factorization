@@ -1,0 +1,46 @@
+# Semiprimi della Tabella I di Curato, Ponzi, Chiatello, Giorgetti,
+# "Benchmark study of SQA and A-PSA for QUBO-based semiprime factorization",
+# APS Open Science 1, 000067 (2026), doi:10.1103/hj46-qw5t.
+# Stesso formato di Numbers_test.txt: <bit> bits <N> = <p> × <q>.
+# Ordine crescente; 13 N sono già in Numbers_test.txt (899 ... 3819047);
+# in 27 casi bit(p) != bit(q) (fattorizzazioni sbilanciate), es. 8219999 = 251 × 32749.
+4 bits 15 = 3 × 5
+5 bits 21 = 3 × 7
+6 bits 35 = 5 × 7
+6 bits 57 = 3 × 19
+7 bits 77 = 7 × 11
+7 bits 123 = 3 × 41
+8 bits 143 = 11 × 13
+8 bits 253 = 11 × 23
+9 bits 451 = 11 × 41
+9 bits 511 = 7 × 73
+10 bits 899 = 29 × 31
+10 bits 1011 = 3 × 337
+11 bits 1769 = 29 × 61
+11 bits 2047 = 23 × 89
+12 bits 4009 = 19 × 211
+12 bits 4087 = 61 × 67
+13 bits 5723 = 59 × 97
+13 bits 8189 = 19 × 431
+14 bits 15853 = 83 × 191
+14 bits 16379 = 11 × 1489
+15 bits 21733 = 103 × 211
+15 bits 32743 = 137 × 239
+16 bits 49583 = 179 × 277
+16 bits 59989 = 239 × 251
+16 bits 65509 = 109 × 601
+17 bits 94037 = 271 × 347
+17 bits 131069 = 53 × 2473
+18 bits 159317 = 313 × 509
+18 bits 262099 = 349 × 751
+19 bits 374599 = 521 × 719
+19 bits 376289 = 571 × 659
+19 bits 524281 = 269 × 1949
+20 bits 881851 = 727 × 1213
+20 bits 1005973 = 997 × 1009
+20 bits 1028171 = 1009 × 1019
+20 bits 1048561 = 911 × 1151
+21 bits 1794953 = 907 × 1979
+21 bits 2093809 = 1447 × 1447
+22 bits 3819047 = 1873 × 2039
+23 bits 8219999 = 251 × 32749
