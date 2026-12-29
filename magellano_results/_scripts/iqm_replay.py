@@ -306,8 +306,6 @@ def main():
     ap.add_argument("--readout-cal", action="store_true", help="aggiunge 2 circuiti di calibrazione del readout e mitiga le probabilita'")
     ap.add_argument("--seed-twirl", type=int, default=12345)
     args = ap.parse_args()
-    if (args.twirl or args.readout_cal) and not args.parallel:
-        ap.error("--twirl e --readout-cal sono implementati solo con --parallel")
     rng = np.random.default_rng(args.seed_twirl)
 
     runs = [(int(a), int(b)) for a, b in (s.split(":") for s in args.runs)]
@@ -383,13 +381,29 @@ def main():
                     print(f"   twirling: {args.twirl} copie, CZ per copia {[int(c.count_ops().get('cz', 0)) for c in batch[:2]]}..., "
                           f"gate r per copia {int(batch[0].count_ops().get('r', 0))} (non twirlato {int(tc_par.count_ops().get('r', 0))})")
             else:
-                batch, phys = tc, None
+                Kt = max(1, args.twirl)
+                batch = [twirl_cz(t, rng) for t in tc for _ in range(Kt)] if args.twirl else list(tc)
+                phys_per = []
+                for t in tc:
+                    meas = {t.find_bit(inst.clbits[0]).index: t.find_bit(inst.qubits[0]).index
+                            for inst in t.data if inst.operation.name == "measure"}
+                    phys_per.append([meas[j] for j in range(q)])
+                assert phys_per[0] == phys_per[1] == phys_per[2], f"qubit misurati diversi tra le basi: {phys_per}"
+                phys = phys_per[0]
+                entry["measured_physical_qubits"] = [f"QB{i + 1}" for i in phys]
+                if args.readout_cal:
+                    batch += readout_cal_circuits(tc[0].num_qubits, phys)
+                entry["twirl_copies"] = args.twirl
+                entry["readout_cal"] = args.readout_cal
+                entry["batch_size"] = len(batch)
+                if args.twirl:
+                    print(f"   twirling: {args.twirl} copie per base, {len(batch)} circuiti nel job")
         total_shots += (shots if args.parallel else 3 * shots)
         if args.backend != "aer" and not (args.submit or args.simulate):
             out["runs"].append(entry)
             continue
         t0 = time.time()
-        n_main = len(batch) - (2 if (args.parallel and args.readout_cal) else 0)
+        n_main = len(batch) - (2 if (args.backend != "aer" and args.readout_cal) else 0)
         shots_each = shots // max(1, args.twirl) if args.twirl else shots
         entry["shots_per_circuit"] = shots_each
         if args.simulate and args.backend != "aer":
@@ -425,10 +439,20 @@ def main():
                 entry["readout_assignment_error"] = [[float(M[1, 0]), float(M[0, 1])] for M in M_all]
                 entry["counts_cal"] = [{k: int(v) for k, v in c.items()} for c in (c0, c1)]
         else:
-            counts = [res.get_counts(i) for i in range(3)]
+            Kt = n_main // 3
+            counts = [{} for _ in range(3)]
+            for b in range(3):
+                for j in range(b * Kt, (b + 1) * Kt):
+                    for k, v in res.get_counts(j).items():
+                        counts[b][k] = counts[b].get(k, 0) + v
+            if args.backend != "aer" and args.readout_cal:
+                c0, c1 = res.get_counts(n_main), res.get_counts(n_main + 1)
+                M_all = confusion_from_cal(c0, c1, len(phys)) * 3
+                entry["readout_assignment_error"] = [[float(M[1, 0]), float(M[0, 1])] for M in M_all[:len(phys)]]
+                entry["counts_cal"] = [{k: int(v) for k, v in c.items()} for c in (c0, c1)]
         shots_eff = sum(counts[0].values())
         probs = [counts_to_probs(c, q, shots_eff) for c in counts]
-        if clbits is not None and args.readout_cal:
+        if args.backend != "aer" and args.readout_cal:
             z_raw = correlators_from_probs(N, q, probs)
             entry["z_measured_raw"] = z_raw.tolist()
             entry["signs_correct_raw"] = int(np.sum(np.sign(z_raw) == np.sign(z_exact)))
