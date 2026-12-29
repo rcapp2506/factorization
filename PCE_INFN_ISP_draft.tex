@@ -1,10 +1,10 @@
+\PassOptionsToPackage{hyphens}{url}
 \documentclass[aps,preprint,onecolumn,notitlepage,nofootinbib]{revtex4-2}
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
 \usepackage{amsmath,amssymb,booktabs,graphicx}
 \usepackage{algpseudocode}   % the float of algorithm.sty clashes with revtex4-2: the algorithm is set inside a table float
 \usepackage{xcolor}
-\PassOptionsToPackage{hyphens}{url}
 \usepackage[colorlinks=true,citecolor=blue,linkcolor=blue,urlcolor=blue]{hyperref}
 
 % Editorial placeholders: remove before submission.
@@ -139,7 +139,7 @@ For this implemented pair, $pq=N$ holds identically, for every $\theta$. The con
 
 \subsection{Serial and parallel objective functions}\label{sec:variants}
 
-The released repository contains two variants of the DoTS code: a serial one (\texttt{FAO\_DoTS/PCE}) and a parallel one (\texttt{FAO\_DoTS/PCE\_parallel}) in which the DE population is evaluated by a pool of worker processes. They differ in the objective, not only in the execution model:
+The released repository contains two variants of the DoTS code: a serial one (\texttt{FAO\_DoTS/PCE}) and a parallel one (\texttt{FAO\_DoTS/\allowbreak PCE\_parallel}) in which the DE population is evaluated by a pool of worker processes. They differ in the objective, not only in the execution model:
 \begin{itemize}
 \item the serial cost includes the regularization $\nu\mathcal{R}$ of Eq.~\eqref{eq:loss} with $\nu=100$; the parallel cost does not;
 \item the current parallel cost adds a fourth indicator, $\lambda\,\mathbb{I}\bigl((a-b) \bmod N = 0\bigr)$, which is the term $\mathbb{I}([x_a - x_b] \bmod N, 0)$ of the article; the serial code and an older parallel loss function kept in the repository (\texttt{loss\_functions\_org.py}) omit it. The article's remaining indicator $\mathbb{I}(x_a, -x_b)$ is implemented in neither, and is in any case unreachable for $a, b \ge 0$ unless $a = b = 0$, which is already penalized;
