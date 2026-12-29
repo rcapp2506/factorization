@@ -1,0 +1,5 @@
+2026-12-29T16:45:57.470111+00:00 emerald N=899 seed=19 shots=20000 parallel=True job_id=01a2c2b1-bade-7301-bc31-62e292d8fdcb
+2026-12-29T16:45:57.840664+00:00 emerald N=16379 seed=9 shots=20000 parallel=True job_id=01a2c2b1-bc70-715a-95c6-0d6f570d35e1
+2026-12-29T16:45:58.331081+00:00 emerald N=2047 seed=14 shots=30000 parallel=True job_id=01a2c2b1-bde3-7035-8ffc-4129fe38371e
+2026-12-29T16:45:58.888725+00:00 emerald N=59989 seed=1 shots=30000 parallel=True job_id=01a2c2b1-c09d-77c5-b8f6-6445bc605f0e
+2026-12-29T16:45:59.410788+00:00 emerald N=881851 seed=3 shots=30000 parallel=True job_id=01a2c2b1-c2c2-76ee-ac86-b15d869add5b
