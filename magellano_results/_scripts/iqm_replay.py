@@ -212,7 +212,7 @@ def garnet_metrics(backend):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", nargs="+", required=True, help="coppie N:seed")
-    ap.add_argument("--shots", type=int, default=20000, help="shot per base")
+    ap.add_argument("--shots", type=int, nargs="+", default=[20000], help="shot per base: uno per tutti o uno per ogni run")
     ap.add_argument("--backend", choices=["aer", "garnet", "emerald"], default="aer")
     ap.add_argument("--submit", action="store_true", help="sottomette davvero i job (consuma crediti)")
     ap.add_argument("--chain", type=str, default=None, help="qubit fisici, es. 0,1,4,9,14,18 (altrimenti scelta automatica)")
@@ -221,7 +221,8 @@ def main():
     args = ap.parse_args()
 
     runs = [(int(a), int(b)) for a, b in (s.split(":") for s in args.runs)]
-    out = dict(backend=args.backend, shots_per_basis=args.shots, timestamp=dt.datetime.now(dt.timezone.utc).isoformat(), runs=[])
+    out = dict(backend=args.backend, shots_per_basis=args.shots, parallel=args.parallel,
+               timestamp=dt.datetime.now(dt.timezone.utc).isoformat(), runs=[])
 
     if args.backend == "aer":
         from qiskit_aer import AerSimulator
@@ -236,13 +237,16 @@ def main():
               sum(1 for k in metrics if isinstance(k, str)), "qubit;", info)
 
     total_shots = 0
+    pending = []   # fase 1: preparazione e sottomissione di tutti i job; fase 2: raccolta in ordine
+    shots_of = dict(zip(runs, args.shots if len(args.shots) == len(runs) else [args.shots[0]] * len(runs)))
     for N, seed in runs:
+        shots = shots_of[(N, seed)]
         params, rec = load_params(N, seed)
         z_exact = correlators(N, K, params)
         m, q, circs = measurement_circuits(N, params)
-        entry = dict(N=N, seed=seed, p_exact=rec["p_int"], q_exact=rec["q_int"], n_qubits=q, m=m,
+        entry = dict(N=N, seed=seed, p_exact=rec["p_int"], q_exact=rec["q_int"], n_qubits=q, m=m, shots_per_basis=shots,
                      z_exact=z_exact.tolist(), zmin_exact=float(np.min(np.abs(z_exact))),
-                     expected_wrong_signs_noiseless=float(m - p_each_sign(z_exact, args.shots).sum()))
+                     expected_wrong_signs_noiseless=float(m - p_each_sign(z_exact, shots).sum()))
         if args.backend == "aer":
             tc = transpile(circs, backend)
         else:
@@ -271,7 +275,7 @@ def main():
                 tc_par, clbits = compose_parallel(tc, q)
                 entry["parallel"] = dict(cz_total=int(tc_par.count_ops().get("cz", 0)), depth=tc_par.depth(), n_qubits_used=3 * q)
                 print(f"   circuito parallelo: {entry['parallel']}")
-        total_shots += (args.shots if args.parallel else 3 * args.shots)
+        total_shots += (shots if args.parallel else 3 * shots)
         if args.backend != "aer" and not (args.submit or args.simulate):
             out["runs"].append(entry)
             continue
@@ -280,21 +284,29 @@ def main():
             from qiskit_aer import AerSimulator
             sim = AerSimulator(seed_simulator=1)
             circuits = [tc_par] if args.parallel else tc
-            circuits = [c for c in circuits]
-            job = sim.run(transpile(circuits, sim), shots=args.shots)
+            job = sim.run(transpile(circuits, sim), shots=shots)
             entry["simulated_transpiled"] = True
         else:
-            job = backend.run([tc_par] if args.parallel else tc, shots=args.shots)
+            job = backend.run([tc_par] if args.parallel else tc, shots=shots)
+            jid = getattr(job, "job_id", lambda: None)()
+            print(f"   job sottomesso: id={jid} ({dt.datetime.now(dt.timezone.utc):%H:%M:%S} UTC)", flush=True)
+            os.makedirs(os.path.join(REPO, "hardware_results", "iqm"), exist_ok=True)
+            with open(os.path.join(REPO, "hardware_results", "iqm", "submitted_jobs.log"), "a") as fh:
+                fh.write(f"{dt.datetime.now(dt.timezone.utc).isoformat()} {args.backend} N={N} seed={seed} shots={shots} parallel={args.parallel} job_id={jid}\n")
+        pending.append((entry, job, q, m, shots, z_exact, clbits if args.parallel else None, t0))
+
+    for entry, job, q, m, shots, z_exact, clbits, t0 in pending:
+        N, seed = entry["N"], entry["seed"]
         res = job.result()
         entry["job_id"] = getattr(job, "job_id", lambda: None)()
         entry["wall_s"] = time.time() - t0
-        if args.parallel:
+        if clbits is not None:
             from qiskit.result import marginal_counts
             allc = res.get_counts(0)
             counts = [marginal_counts(allc, indices=idx) for idx in clbits]
         else:
             counts = [res.get_counts(i) for i in range(3)]
-        probs = [counts_to_probs(c, q, args.shots) for c in counts]
+        probs = [counts_to_probs(c, q, shots) for c in counts]
         z = correlators_from_probs(N, q, probs)
         a, b, p, qq = decode(N, z)
         ok = (p * qq == N and 1 < p < N)
@@ -303,8 +315,11 @@ def main():
                      shrink_factor=float(np.dot(z, z_exact) / np.dot(z_exact, z_exact)),
                      counts=[{k: int(v) for k, v in c.items()} for c in counts])
         print(f"N={N} seed={seed}: segni giusti {entry['signs_correct']}/{m}, |z|min esatto {entry['zmin_exact']:.4f}, "
-              f"fattore di contrazione {entry['shrink_factor']:.3f}, decodifica {p} x {qq} -> {'OK' if ok else 'fallita'}")
+              f"fattore di contrazione {entry['shrink_factor']:.3f}, decodifica {p} x {qq} -> {'OK' if ok else 'fallita'}", flush=True)
         out["runs"].append(entry)
+        if args.submit:   # salvataggio incrementale: un job perso non perde gli altri
+            os.makedirs(os.path.join(REPO, "hardware_results", "iqm"), exist_ok=True)
+            json.dump(out, open(os.path.join(REPO, "hardware_results", "iqm", "_partial_latest.json"), "w"), indent=1)
 
     out["total_shots"] = total_shots
     print(f"\nshot totali: {total_shots}")
