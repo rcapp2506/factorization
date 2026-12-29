@@ -67,7 +67,7 @@ def errbar(ax, S, dx, color, label, marker="o", mfc=None):
     y = [v for _, _, v, *_ in S]
     yerr = [[v - lo for _, _, v, lo, _, _ in S], [hi - v for _, _, v, _, hi, _ in S]]
     ax.errorbar(x, y, yerr=yerr, fmt=marker, color=color, mfc=mfc or color, mec=color,
-                ms=5, lw=1.4, capsize=2, elinewidth=1, label=label, zorder=3)
+                ms=3.5, lw=1, capsize=1.5, elinewidth=0.8, label=label, zorder=3)
 
 
 def style(ax):
@@ -76,15 +76,15 @@ def style(ax):
         ax.spines[s].set_visible(False)
     for s in ("left", "bottom"):
         ax.spines[s].set_color("#c2c2c2")
-    ax.tick_params(colors=INK2, labelsize=8)
+    ax.tick_params(colors=INK2, labelsize=6.5)
     ax.yaxis.grid(True, color=GRID, lw=0.6)
     ax.set_axisbelow(True)
     ax.set_ylim(-0.03, 1.08)
-    ax.set_ylabel("success fraction $p_s$", color=INK2, fontsize=9)
-    ax.set_xlabel("bits of $N$", color=INK2, fontsize=9)
+    ax.set_ylabel("success fraction $p_s$", color=INK2, fontsize=7)
+    ax.set_xlabel("bits of $N$", color=INK2, fontsize=7)
 
 
-fig, (a, b) = plt.subplots(1, 2, figsize=(10.5, 3.9))
+fig, (a, b) = plt.subplots(1, 2, figsize=(6.5, 2.9))
 fig.patch.set_facecolor("white")
 
 # (a) replica k=4
@@ -98,8 +98,8 @@ errbar(a, par, 0.15, AQUA, "this work, parallel, $\\lambda=N$", marker="D")
 errbar(a, l10, 0.45, YELLOW, "this work, parallel, $\\lambda=10$", marker="^")
 style(a)
 a.set_xticks([10, 14, 18, 22, 26, 30, 34, 39])
-a.set_title("(a) replication of the $k=4$ benchmark (10 000 generations)", fontsize=9.5, color=INK, loc="left")
-a.legend(fontsize=7.5, frameon=False, loc="lower left", labelcolor=INK2)
+a.set_title("(a) replication of the $k=4$ benchmark", fontsize=7.5, color=INK, loc="left")
+a.legend(fontsize=6, frameon=False, loc="lower left", labelcolor=INK2)
 
 # (b) campagna Curato
 cur_all = series(load_runs("curato_k3_it3000", 3000))
@@ -119,21 +119,21 @@ def spread(S):
     return out
 errbar(b, spread(cur_all), -0.12, BLUE, "PCE/DoTS $k=3$: all successes")
 errbar(b, spread(cur_early), 0.12, AQUA, "PCE/DoTS $k=3$: early stops only", marker="D", mfc="white")
-b.plot([x for x, *_ in spread(ann)], [v for _, _, v, *_ in ann], "s", color=ORANGE, ms=5,
+b.plot([x for x, *_ in spread(ann)], [v for _, _, v, *_ in ann], "s", color=ORANGE, ms=3.5,
        label="best annealer (Curato et al.): max(SQA-CE, A-PSA-CE)", zorder=2)
 style(b)
 b.set_xticks([4, 8, 12, 16, 20, 23])
-b.set_title("(b) 40 semiprimes of Curato et al. (PCE: 3 000 generations, 20 seeds)", fontsize=9.5, color=INK, loc="left")
-b.legend(fontsize=7.5, frameon=False, loc="lower left", labelcolor=INK2)
+b.set_title("(b) 40 semiprimes of Curato et al.", fontsize=7.5, color=INK, loc="left")
+b.legend(fontsize=6, frameon=False, loc="lower left", labelcolor=INK2)
 # etichette dirette sulle istanze notevoli
 for bits, N, v, *_ in ann:
     if N in (59989, 8219999):
         b.annotate(f"{N:,}".replace(",", " "), (bits, v), xytext=(4, -9 if N == 59989 else 4),
-                   textcoords="offset points", fontsize=7, color=INK2)
+                   textcoords="offset points", fontsize=5.5, color=INK2)
 for bits, N, v, lo, hi, n in spread(cur_all):
     if N in (2093809, 3819047):
         b.annotate(f"{N:,}".replace(",", " "), (bits, v), xytext=(-4, 6), ha="right",
-                   textcoords="offset points", fontsize=7, color=INK2)
+                   textcoords="offset points", fontsize=5.5, color=INK2)
 
 fig.tight_layout(w_pad=2.0)
 import os
