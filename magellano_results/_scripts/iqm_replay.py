@@ -1,0 +1,253 @@
+"""Replay su hardware IQM dei circuiti finali di PCE/DoTS (k=3).
+
+Per ogni coppia (N, seed) prende i parametri finali del run riuscito della
+campagna curato_k3_it3000, costruisce i tre circuiti di misura (basi X, Y, Z,
+stessa convenzione del codice originale: H, S^dag H, nessuna), li esegue e
+ricostruisce i 2*bit(N) correlatori, i segni, i bit, (a, b) e i fattori.
+Confronta con i correlatori esatti.
+
+Backend:
+  --backend aer     simulatore locale (shot finiti, senza rumore): verifica della pipeline
+  --backend garnet  IQM Resonance; SENZA --submit si limita a trascrivere i circuiti,
+                    scegliere la catena di qubit e stampare il costo stimato (nessun job);
+                    con --submit sottomette e consuma crediti.
+
+Uso (radice del repo, env iqm):
+  conda run -n iqm python magellano_results/_scripts/iqm_replay.py --runs 35:9 899:19 --shots 20000 --backend aer
+  conda run -n iqm python magellano_results/_scripts/iqm_replay.py --runs 35:9 --shots 20000 --backend garnet [--submit]
+I risultati vanno in hardware_results/iqm/<timestamp>_<backend>.json.
+"""
+import argparse
+import datetime as dt
+import glob
+import json
+import math
+import os
+import re
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qpu_common import REPO, build_circuit, correlators, setup, p_each_sign  # noqa: E402
+from src.tensor_exp_value import (build_probability_tensor, build_sign_tensor,   # noqa: E402
+                                  run_with_probabilities, select_nodes_from_aux)
+
+from qiskit import ClassicalRegister, transpile  # noqa: E402
+
+K, TAG = 3, "curato_k3_it3000"
+
+
+def load_params(N, seed):
+    fn = glob.glob(os.path.join(REPO, "magellano_results", TAG, f"N{N}", f"seed_{seed}", "**", "*.json"), recursive=True)
+    assert fn, f"nessun record per N={N} seed={seed}"
+    r = json.load(open(fn[0]))["resultados"][-1]
+    assert r["p_int"] * r["q_int"] == N and 1 < r["p_int"] < N, "il run non e' riuscito"
+    return np.array(r["params"]), r
+
+
+def measurement_circuits(N, params):
+    """[qc_x, qc_y, qc_z] con misure, parametri assegnati."""
+    m, q, L, qc = build_circuit(N, K)
+    qc = qc.assign_parameters(params) if qc.parameters else qc
+    out = []
+    for basis in "xyz":
+        c = qc.copy()
+        if basis == "x":
+            for i in range(q):
+                c.h(i)
+        elif basis == "y":
+            for i in range(q):
+                c.sdg(i)
+                c.h(i)
+        c.add_register(ClassicalRegister(q))
+        c.measure(range(q), range(q))
+        out.append(c)
+    return m, q, out
+
+
+def counts_to_probs(counts, q, shots):
+    """Stessa convenzione di build_probability_tensor: indice = int(bitstring Qiskit, 2)."""
+    p = np.zeros(2 ** q)
+    for bits, c in counts.items():
+        p[int(bits.replace(" ", ""), 2)] += c
+    return p / shots
+
+
+def decode(N, z):
+    m = 2 * N.bit_length()
+    ell = N.bit_length()
+    x = [(1 + (1 if v > 0 else -1)) // 2 for v in z]
+    a = sum(x[i] << i for i in range(ell))
+    b = sum(x[ell + i] << i for i in range(ell))
+    p = math.gcd(a - b, N) if a != b else 0
+    return a, b, p, (N // p if p else 0)
+
+
+def correlators_from_probs(N, q, probs_xyz):
+    m = 2 * N.bit_length()
+    p_t = build_probability_tensor(probs_xyz, 1, q)
+    aux = run_with_probabilities(build_sign_tensor(3, q, K), p_t)["reshaped_result"]
+    return np.array(list(select_nodes_from_aux(aux, m, m // 3).values()))
+
+
+def best_chain(backend, q, metrics, pairs):
+    """Disposizione di q qubit fisici (un cammino semplice del reticolo) che massimizza
+    la fedelta' stimata del circuito. L'ansatz accoppia i qubit ad anello (coppia (q-1, 0)
+    inclusa): un anello di 4 o 6 qubit esiste sul reticolo quadrato di Garnet, uno di 5 no
+    (reticolo bipartito) e la coppia (4, 0) richiede uno SWAP (3 CZ) per ogni rotazione.
+    Costo: 2 CZ per rotazione su coppia adiacente, 2 + 3 (d - 1) CZ a distanza d; ogni CZ
+    pesa la fedelta' IRB dell'arco (mediana per gli archi non misurati), piu' il readout.
+    metrics: {('QB1','QB2'): f_cz, 'QB1': f_readout}; pairs: coppie logiche (i, j) del circuito."""
+    import networkx as nx
+    G = nx.Graph()
+    G.add_edges_from(map(tuple, backend.coupling_map.get_edges()))
+    names = {i: f"QB{i + 1}" for i in range(backend.num_qubits)}
+    cz = {k: v for k, v in metrics.items() if isinstance(k, tuple)}
+    f_med = sorted(cz.values())[len(cz) // 2] if cz else 0.99
+    dist = dict(nx.all_pairs_shortest_path_length(G))
+
+    def f_edge(a, b):
+        return cz.get((names[a], names[b]), cz.get((names[b], names[a]), f_med))
+
+    def score(path):
+        s, n_cz = 0.0, 0
+        for i, j in pairs:
+            a, b = path[i], path[j]
+            d = dist[a][b]
+            if d == 1:
+                s += 2 * math.log(f_edge(a, b)); n_cz += 2
+            else:
+                route = nx.shortest_path(G, a, b)
+                f_route = min(f_edge(x, y) for x, y in zip(route, route[1:]))
+                s += (2 + 3 * (d - 1)) * math.log(f_route); n_cz += 2 + 3 * (d - 1)
+        for a in path:
+            s += math.log(max(metrics.get(names[a], 0.98), 1e-6))
+        return s, n_cz
+
+    best, best_s, best_cz = None, -1e9, None
+    def dfs(path):
+        nonlocal best, best_s, best_cz
+        if len(path) == q:
+            s, n_cz = score(path)
+            if s > best_s:
+                best, best_s, best_cz = list(path), s, n_cz
+            return
+        for nxt in G[path[-1]]:
+            if nxt not in path:
+                path.append(nxt); dfs(path); path.pop()
+    for start in range(backend.num_qubits):
+        dfs([start])
+    return best, math.exp(best_s), best_cz
+
+
+def garnet_metrics(backend):
+    """Estrae fedelta' CZ per coppia e readout per qubit dal set di metriche corrente."""
+    out, info = {}, {}
+    try:
+        dqa = backend.client.get_dynamic_quantum_architecture()
+        qm = backend.client.get_quality_metric_set(dqa.calibration_set_id).model_dump(mode="json")
+        info["calibration_set_id"] = str(dqa.calibration_set_id)
+        info["metrics_created"] = str(qm.get("created_timestamp"))
+        # campi osservati il 29/12/2026 su Garnet:
+        #   metrics.irb.cz.slepian_crf.QB10__QB11.fidelity:par=d2   (fedelta' CZ, IRB)
+        #   metrics.ssro.measure.constant.QB2.assignment_error      (errore di readout)
+        #   metrics.model.QB1.t1_time, .t2_echo_time, ...
+        for o in qm.get("observations", []):
+            field, val = o.get("dut_field", ""), o.get("value")
+            if not isinstance(val, (int, float)) or o.get("invalid"):
+                continue
+            parts = field.split(".")
+            if ".irb.cz." in field and parts[-1].startswith("fidelity"):
+                loc = next(p for p in parts if "__" in p)
+                a, b = loc.split("__")
+                out[(a, b)] = float(val)
+            elif ".ssro." in field and parts[-1] == "assignment_error":
+                out[parts[-2]] = 1.0 - float(val)
+            elif parts[-1] in ("t1_time", "t2_echo_time"):
+                out.setdefault("_coherence", {})[(parts[-2], parts[-1])] = float(val)
+    except Exception as e:  # noqa: BLE001
+        info["metrics_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    return out, info
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--runs", nargs="+", required=True, help="coppie N:seed")
+    ap.add_argument("--shots", type=int, default=20000, help="shot per base")
+    ap.add_argument("--backend", choices=["aer", "garnet", "emerald"], default="aer")
+    ap.add_argument("--submit", action="store_true", help="sottomette davvero i job (consuma crediti)")
+    ap.add_argument("--chain", type=str, default=None, help="qubit fisici, es. 0,1,4,9,14,18 (altrimenti scelta automatica)")
+    args = ap.parse_args()
+
+    runs = [(int(a), int(b)) for a, b in (s.split(":") for s in args.runs)]
+    out = dict(backend=args.backend, shots_per_basis=args.shots, timestamp=dt.datetime.now(dt.timezone.utc).isoformat(), runs=[])
+
+    if args.backend == "aer":
+        from qiskit_aer import AerSimulator
+        backend = AerSimulator(seed_simulator=1)
+        metrics, info = {}, {}
+    else:
+        from iqm.qiskit_iqm import IQMProvider, transpile_to_IQM
+        backend = IQMProvider(url="https://resonance.iqm.tech", quantum_computer=args.backend).get_backend()
+        metrics, info = garnet_metrics(backend)
+        out.update(info)
+        print("metriche: CZ note per", sum(1 for k in metrics if isinstance(k, tuple)), "coppie; readout per",
+              sum(1 for k in metrics if isinstance(k, str)), "qubit;", info)
+
+    total_shots = 0
+    for N, seed in runs:
+        params, rec = load_params(N, seed)
+        z_exact = correlators(N, K, params)
+        m, q, circs = measurement_circuits(N, params)
+        entry = dict(N=N, seed=seed, p_exact=rec["p_int"], q_exact=rec["q_int"], n_qubits=q, m=m,
+                     z_exact=z_exact.tolist(), zmin_exact=float(np.min(np.abs(z_exact))),
+                     expected_wrong_signs_noiseless=float(m - p_each_sign(z_exact, args.shots).sum()))
+        if args.backend == "aer":
+            tc = transpile(circs, backend)
+        else:
+            pairs = [tuple(circs[2].find_bit(b).index for b in g.qubits) for g in circs[2].data if len(g.qubits) == 2]
+            if args.chain:
+                chain, f_est, cz_est = [int(x) for x in args.chain.split(",")], None, None
+            else:
+                chain, f_est, cz_est = best_chain(backend, q, metrics, pairs)
+            entry["physical_qubits"] = [f"QB{i + 1}" for i in chain]
+            entry["fidelity_estimate"] = f_est
+            tc = [transpile_to_IQM(c, backend=backend, initial_layout=chain, optimization_level=3) for c in circs]
+            ops = [dict(t.count_ops()) for t in tc]
+            entry["transpiled"] = [dict(cz=o.get("cz", 0), r=o.get("r", 0), depth=t.depth()) for o, t in zip(ops, tc)]
+            print(f"N={N} seed={seed}: {q} qubit su {entry['physical_qubits']}; CZ per circuito {[o['cz'] for o in entry['transpiled']]} "
+                  f"(stima {cz_est}), profondita' {[o['depth'] for o in entry['transpiled']]}, fedelta' stimata {f_est}")
+        total_shots += 3 * args.shots
+        if args.backend != "aer" and not args.submit:
+            out["runs"].append(entry)
+            continue
+        t0 = time.time()
+        job = backend.run(tc, shots=args.shots)
+        res = job.result()
+        entry["job_id"] = getattr(job, "job_id", lambda: None)()
+        entry["wall_s"] = time.time() - t0
+        counts = [res.get_counts(i) for i in range(3)]
+        probs = [counts_to_probs(c, q, args.shots) for c in counts]
+        z = correlators_from_probs(N, q, probs)
+        a, b, p, qq = decode(N, z)
+        ok = (p * qq == N and 1 < p < N)
+        entry.update(z_measured=z.tolist(), signs_correct=int(np.sum(np.sign(z) == np.sign(z_exact))),
+                     a=a, b=b, p=p, q=qq, success=bool(ok),
+                     shrink_factor=float(np.dot(z, z_exact) / np.dot(z_exact, z_exact)),
+                     counts=[{k: int(v) for k, v in c.items()} for c in counts])
+        print(f"N={N} seed={seed}: segni giusti {entry['signs_correct']}/{m}, |z|min esatto {entry['zmin_exact']:.4f}, "
+              f"fattore di contrazione {entry['shrink_factor']:.3f}, decodifica {p} x {qq} -> {'OK' if ok else 'fallita'}")
+        out["runs"].append(entry)
+
+    out["total_shots"] = total_shots
+    print(f"\nshot totali: {total_shots}")
+    os.makedirs(os.path.join(REPO, "hardware_results", "iqm"), exist_ok=True)
+    fn = os.path.join(REPO, "hardware_results", "iqm", f"{dt.datetime.now():%Y%m%d_%H%M%S}_{args.backend}{'' if args.submit or args.backend == 'aer' else '_dryrun'}.json")
+    json.dump(out, open(fn, "w"), indent=1)
+    print("scritto", os.path.relpath(fn, REPO))
+
+
+if __name__ == "__main__":
+    main()
