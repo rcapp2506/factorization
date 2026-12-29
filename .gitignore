@@ -12,3 +12,4 @@ magellano_results/_scripts/sacct_*.txt
 docs/*.pdf
 *:Zone.Identifier
 *.ipynb_checkpoints/
+jobs-*.json
