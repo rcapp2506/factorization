@@ -115,7 +115,9 @@ def best_chain(backend, q, metrics, pairs):
         s, n_cz = 0.0, 0
         for i, j in pairs:
             a, b = path[i], path[j]
-            d = dist[a][b]
+            d = dist[a].get(b)
+            if d is None:            # componenti sconnesse (sottoinsieme di qubit liberi)
+                return -1e9, 0
             if d == 1:
                 s += 2 * math.log(f_edge(a, b)); n_cz += 2
             else:
@@ -137,9 +139,44 @@ def best_chain(backend, q, metrics, pairs):
         for nxt in G[path[-1]]:
             if nxt not in path:
                 path.append(nxt); dfs(path); path.pop()
-    for start in range(backend.num_qubits):
+    for start in G.nodes:
         dfs([start])
     return best, math.exp(best_s), best_cz
+
+
+def disjoint_layouts(backend, q, metrics, pairs, k):
+    """k disposizioni disgiunte (greedy: la migliore sui qubit ancora liberi) con fedelta' e CZ stimati."""
+    free, out = set(range(backend.num_qubits)), []
+    for _ in range(k):
+        edges = [e for e in backend.coupling_map.get_edges() if e[0] in free and e[1] in free]
+
+        class _Sub:
+            num_qubits = backend.num_qubits
+
+            class coupling_map:  # noqa: N801
+                @staticmethod
+                def get_edges():
+                    return edges
+        chain, f, ncz = best_chain(_Sub, q, metrics, pairs)
+        if chain is None:
+            break
+        out.append((chain, f, ncz))
+        free -= set(chain)
+    return out
+
+
+def compose_parallel(tcs, q):
+    """Compone circuiti trascritti (tutti sui qubit fisici del backend, su qubit disgiunti) in uno solo;
+    ritorna il circuito e, per ciascuna copia, gli indici dei suoi bit classici."""
+    from qiskit import QuantumCircuit
+    base = QuantumCircuit(tcs[0].num_qubits)
+    clbit_idx = []
+    for i, t in enumerate(tcs):
+        creg = ClassicalRegister(q, f"c{i}")
+        base.add_register(creg)
+        base.compose(t, qubits=range(t.num_qubits), clbits=list(creg), inplace=True)
+        clbit_idx.append([base.find_bit(b).index for b in creg])
+    return base, clbit_idx
 
 
 def garnet_metrics(backend):
@@ -179,6 +216,8 @@ def main():
     ap.add_argument("--backend", choices=["aer", "garnet", "emerald"], default="aer")
     ap.add_argument("--submit", action="store_true", help="sottomette davvero i job (consuma crediti)")
     ap.add_argument("--chain", type=str, default=None, help="qubit fisici, es. 0,1,4,9,14,18 (altrimenti scelta automatica)")
+    ap.add_argument("--parallel", action="store_true", help="le tre basi X, Y, Z in parallelo su tre anelli disgiunti (un job per N)")
+    ap.add_argument("--simulate", action="store_true", help="esegue su Aer il circuito trascritto per il backend IQM (verifica, nessun job)")
     args = ap.parse_args()
 
     runs = [(int(a), int(b)) for a, b in (s.split(":") for s in args.runs)]
@@ -208,27 +247,53 @@ def main():
             tc = transpile(circs, backend)
         else:
             pairs = [tuple(circs[2].find_bit(b).index for b in g.qubits) for g in circs[2].data if len(g.qubits) == 2]
-            if args.chain:
-                chain, f_est, cz_est = [int(x) for x in args.chain.split(",")], None, None
+            if args.parallel:
+                lay = disjoint_layouts(backend, q, metrics, pairs, 3)
+                assert len(lay) == 3, f"solo {len(lay)} anelli disgiunti disponibili"
+                chains = [c for c, _, _ in lay]
+                entry["physical_qubits"] = [[f"QB{i + 1}" for i in c] for c in chains]
+                entry["fidelity_estimate"] = [f for _, f, _ in lay]
+                cz_est = [n for _, _, n in lay]
             else:
-                chain, f_est, cz_est = best_chain(backend, q, metrics, pairs)
-            entry["physical_qubits"] = [f"QB{i + 1}" for i in chain]
-            entry["fidelity_estimate"] = f_est
-            tc = [transpile_to_IQM(c, backend=backend, initial_layout=chain, optimization_level=3) for c in circs]
+                if args.chain:
+                    chain, f_est, cz_est = [int(x) for x in args.chain.split(",")], None, None
+                else:
+                    chain, f_est, cz_est = best_chain(backend, q, metrics, pairs)
+                chains = [chain] * 3
+                entry["physical_qubits"] = [f"QB{i + 1}" for i in chain]
+                entry["fidelity_estimate"] = f_est
+            tc = [transpile_to_IQM(c, backend=backend, initial_layout=ch, optimization_level=3) for c, ch in zip(circs, chains)]
             ops = [dict(t.count_ops()) for t in tc]
             entry["transpiled"] = [dict(cz=o.get("cz", 0), r=o.get("r", 0), depth=t.depth()) for o, t in zip(ops, tc)]
             print(f"N={N} seed={seed}: {q} qubit su {entry['physical_qubits']}; CZ per circuito {[o['cz'] for o in entry['transpiled']]} "
-                  f"(stima {cz_est}), profondita' {[o['depth'] for o in entry['transpiled']]}, fedelta' stimata {f_est}")
-        total_shots += 3 * args.shots
-        if args.backend != "aer" and not args.submit:
+                  f"(stima {cz_est}), profondita' {[o['depth'] for o in entry['transpiled']]}, fedelta' stimata {entry['fidelity_estimate']}")
+            if args.parallel:
+                tc_par, clbits = compose_parallel(tc, q)
+                entry["parallel"] = dict(cz_total=int(tc_par.count_ops().get("cz", 0)), depth=tc_par.depth(), n_qubits_used=3 * q)
+                print(f"   circuito parallelo: {entry['parallel']}")
+        total_shots += (args.shots if args.parallel else 3 * args.shots)
+        if args.backend != "aer" and not (args.submit or args.simulate):
             out["runs"].append(entry)
             continue
         t0 = time.time()
-        job = backend.run(tc, shots=args.shots)
+        if args.simulate and args.backend != "aer":
+            from qiskit_aer import AerSimulator
+            sim = AerSimulator(seed_simulator=1)
+            circuits = [tc_par] if args.parallel else tc
+            circuits = [c for c in circuits]
+            job = sim.run(transpile(circuits, sim), shots=args.shots)
+            entry["simulated_transpiled"] = True
+        else:
+            job = backend.run([tc_par] if args.parallel else tc, shots=args.shots)
         res = job.result()
         entry["job_id"] = getattr(job, "job_id", lambda: None)()
         entry["wall_s"] = time.time() - t0
-        counts = [res.get_counts(i) for i in range(3)]
+        if args.parallel:
+            from qiskit.result import marginal_counts
+            allc = res.get_counts(0)
+            counts = [marginal_counts(allc, indices=idx) for idx in clbits]
+        else:
+            counts = [res.get_counts(i) for i in range(3)]
         probs = [counts_to_probs(c, q, args.shots) for c in counts]
         z = correlators_from_probs(N, q, probs)
         a, b, p, qq = decode(N, z)
@@ -244,7 +309,8 @@ def main():
     out["total_shots"] = total_shots
     print(f"\nshot totali: {total_shots}")
     os.makedirs(os.path.join(REPO, "hardware_results", "iqm"), exist_ok=True)
-    fn = os.path.join(REPO, "hardware_results", "iqm", f"{dt.datetime.now():%Y%m%d_%H%M%S}_{args.backend}{'' if args.submit or args.backend == 'aer' else '_dryrun'}.json")
+    suffix = "" if args.submit or args.backend == "aer" else ("_sim" if args.simulate else "_dryrun")
+    fn = os.path.join(REPO, "hardware_results", "iqm", f"{dt.datetime.now():%Y%m%d_%H%M%S}_{args.backend}{'_par' if args.parallel else ''}{suffix}.json")
     json.dump(out, open(fn, "w"), indent=1)
     print("scritto", os.path.relpath(fn, REPO))
 
