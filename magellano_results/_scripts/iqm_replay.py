@@ -179,6 +179,90 @@ def compose_parallel(tcs, q):
     return base, clbit_idx
 
 
+_CZ_TWIRL = None
+
+
+def _cz_twirl_table():
+    """Per ogni coppia di Pauli (P, Q): la coppia (P', Q') con CZ (P x Q) = (P' x Q') CZ (a meno di fase)."""
+    global _CZ_TWIRL
+    if _CZ_TWIRL is None:
+        from qiskit.quantum_info import Pauli
+        from qiskit.circuit.library import CZGate
+        tab = []
+        for p in "IXYZ":
+            for qq in "IXYZ":
+                before = Pauli(qq + p)          # etichetta Qiskit: qubit 1 a sinistra, qubit 0 a destra
+                after = before.evolve(CZGate())  # CZ P CZ^dag
+                lab = after.to_label().lstrip("-i")
+                tab.append(((p, qq), (lab[1], lab[0])))
+        _CZ_TWIRL = tab
+    return _CZ_TWIRL
+
+
+def twirl_cz(circ, rng):
+    """Copia del circuito (gia' trascritto: r, cz, measure) con ogni CZ avvolto da Pauli casuali
+    che lo lasciano invariato; i Pauli sono fusi nei gate 'r' adiacenti."""
+    from qiskit import QuantumCircuit
+    from qiskit.transpiler import PassManager
+    from qiskit.transpiler.passes import Optimize1qGatesDecomposition
+    tab = _cz_twirl_table()
+    out = QuantumCircuit(*circ.qregs, *circ.cregs)
+    paulis = {"X": out.x, "Y": out.y, "Z": out.z}
+    for inst in circ.data:
+        if inst.operation.name == "cz":
+            (p, qq), (p2, q2) = tab[rng.integers(len(tab))]
+            a, b = inst.qubits
+            if p != "I": paulis[p](a)
+            if qq != "I": paulis[qq](b)
+            out.cz(a, b)
+            if p2 != "I": paulis[p2](a)
+            if q2 != "I": paulis[q2](b)
+        else:
+            out.append(inst.operation, inst.qubits, inst.clbits)
+    return PassManager([Optimize1qGatesDecomposition(basis=["r"])]).run(out)
+
+
+def readout_cal_circuits(n_phys, qubits):
+    """Due circuiti (tutti |0>, tutti |1>) sui qubit fisici dati, un registro classico di len(qubits) bit."""
+    from qiskit import QuantumCircuit
+    out = []
+    for flip in (False, True):
+        c = QuantumCircuit(n_phys)
+        creg = ClassicalRegister(len(qubits), "cal")
+        c.add_register(creg)
+        for i, qb in enumerate(qubits):
+            if flip:
+                c.x(qb)
+        c.barrier()
+        for i, qb in enumerate(qubits):
+            c.measure(qb, creg[i])
+        out.append(c)
+    return out
+
+
+def confusion_from_cal(counts0, counts1, nq):
+    """Matrici 2x2 per qubit: M[q][misurato, preparato] dalle due calibrazioni (bit i = qubit i)."""
+    M = []
+    for i in range(nq):
+        p1_given0 = sum(v for k, v in counts0.items() if k.replace(" ", "")[::-1][i] == "1") / sum(counts0.values())
+        p0_given1 = sum(v for k, v in counts1.items() if k.replace(" ", "")[::-1][i] == "0") / sum(counts1.values())
+        M.append(np.array([[1 - p1_given0, p0_given1], [p1_given0, 1 - p0_given1]]))
+    return M
+
+
+def mitigate_probs(p, M_list):
+    """Inverte la matrice di confusione tensoriale sul vettore di probabilita' p (indice = int(bitstring, 2),
+    bit i = qubit i); poi proietta sul simplesso (taglio dei negativi e rinormalizzazione)."""
+    nq = len(M_list)
+    t = p.reshape([2] * nq)   # asse 0 = bit piu' significativo = qubit nq-1
+    for i, M in enumerate(M_list):
+        ax = nq - 1 - i
+        t = np.moveaxis(np.tensordot(np.linalg.inv(M), t, axes=([1], [ax])), 0, ax)
+    t = t.reshape(-1)
+    t = np.clip(t, 0, None)
+    return t / t.sum()
+
+
 def garnet_metrics(backend):
     """Estrae fedelta' CZ per coppia e readout per qubit dal set di metriche corrente."""
     out, info = {}, {}
@@ -218,7 +302,13 @@ def main():
     ap.add_argument("--chain", type=str, default=None, help="qubit fisici, es. 0,1,4,9,14,18 (altrimenti scelta automatica)")
     ap.add_argument("--parallel", action="store_true", help="le tre basi X, Y, Z in parallelo su tre anelli disgiunti (un job per N)")
     ap.add_argument("--simulate", action="store_true", help="esegue su Aer il circuito trascritto per il backend IQM (verifica, nessun job)")
+    ap.add_argument("--twirl", type=int, default=0, help="K copie con Pauli twirling dei CZ (shot divisi per K); 0 = nessuno")
+    ap.add_argument("--readout-cal", action="store_true", help="aggiunge 2 circuiti di calibrazione del readout e mitiga le probabilita'")
+    ap.add_argument("--seed-twirl", type=int, default=12345)
     args = ap.parse_args()
+    if (args.twirl or args.readout_cal) and not args.parallel:
+        ap.error("--twirl e --readout-cal sono implementati solo con --parallel")
+    rng = np.random.default_rng(args.seed_twirl)
 
     runs = [(int(a), int(b)) for a, b in (s.split(":") for s in args.runs)]
     out = dict(backend=args.backend, shots_per_basis=args.shots, parallel=args.parallel,
@@ -249,6 +339,7 @@ def main():
                      expected_wrong_signs_noiseless=float(m - p_each_sign(z_exact, shots).sum()))
         if args.backend == "aer":
             tc = transpile(circs, backend)
+            batch, phys = tc, None
         else:
             pairs = [tuple(circs[2].find_bit(b).index for b in g.qubits) for g in circs[2].data if len(g.qubits) == 2]
             if args.parallel:
@@ -275,38 +366,73 @@ def main():
                 tc_par, clbits = compose_parallel(tc, q)
                 entry["parallel"] = dict(cz_total=int(tc_par.count_ops().get("cz", 0)), depth=tc_par.depth(), n_qubits_used=3 * q)
                 print(f"   circuito parallelo: {entry['parallel']}")
+                batch = [twirl_cz(tc_par, rng) for _ in range(args.twirl)] if args.twirl else [tc_par]
+                # qubit fisico letto da ciascun bit classico (dopo l'eventuale SWAP di routing), copia per copia
+                phys = []
+                for t in tc:
+                    meas = {t.find_bit(inst.clbits[0]).index: t.find_bit(inst.qubits[0]).index
+                            for inst in t.data if inst.operation.name == "measure"}
+                    phys += [meas[j] for j in range(q)]
+                entry["measured_physical_qubits"] = [f"QB{i + 1}" for i in phys]
+                if args.readout_cal:
+                    batch += readout_cal_circuits(tc_par.num_qubits, phys)
+                entry["twirl_copies"] = args.twirl
+                entry["readout_cal"] = args.readout_cal
+                entry["batch_size"] = len(batch)
+                if args.twirl:
+                    print(f"   twirling: {args.twirl} copie, CZ per copia {[int(c.count_ops().get('cz', 0)) for c in batch[:2]]}..., "
+                          f"gate r per copia {int(batch[0].count_ops().get('r', 0))} (non twirlato {int(tc_par.count_ops().get('r', 0))})")
+            else:
+                batch, phys = tc, None
         total_shots += (shots if args.parallel else 3 * shots)
         if args.backend != "aer" and not (args.submit or args.simulate):
             out["runs"].append(entry)
             continue
         t0 = time.time()
+        n_main = len(batch) - (2 if (args.parallel and args.readout_cal) else 0)
+        shots_each = shots // max(1, args.twirl) if args.twirl else shots
+        entry["shots_per_circuit"] = shots_each
         if args.simulate and args.backend != "aer":
             from qiskit_aer import AerSimulator
             sim = AerSimulator(seed_simulator=1)
-            circuits = [tc_par] if args.parallel else tc
-            job = sim.run(transpile(circuits, sim), shots=shots)
+            job = sim.run(transpile(batch, sim), shots=shots_each)
             entry["simulated_transpiled"] = True
         else:
-            job = backend.run([tc_par] if args.parallel else tc, shots=shots)
+            job = backend.run(batch, shots=shots_each)
             jid = getattr(job, "job_id", lambda: None)()
             print(f"   job sottomesso: id={jid} ({dt.datetime.now(dt.timezone.utc):%H:%M:%S} UTC)", flush=True)
             os.makedirs(os.path.join(REPO, "hardware_results", "iqm"), exist_ok=True)
             with open(os.path.join(REPO, "hardware_results", "iqm", "submitted_jobs.log"), "a") as fh:
                 fh.write(f"{dt.datetime.now(dt.timezone.utc).isoformat()} {args.backend} N={N} seed={seed} shots={shots} parallel={args.parallel} job_id={jid}\n")
-        pending.append((entry, job, q, m, shots, z_exact, clbits if args.parallel else None, t0))
+        pending.append((entry, job, q, m, shots, z_exact, clbits if args.parallel else None, t0, n_main, phys))
 
-    for entry, job, q, m, shots, z_exact, clbits, t0 in pending:
+    for entry, job, q, m, shots, z_exact, clbits, t0, n_main, phys in pending:
         N, seed = entry["N"], entry["seed"]
         res = job.result()
         entry["job_id"] = getattr(job, "job_id", lambda: None)()
         entry["wall_s"] = time.time() - t0
         if clbits is not None:
             from qiskit.result import marginal_counts
-            allc = res.get_counts(0)
-            counts = [marginal_counts(allc, indices=idx) for idx in clbits]
+            counts = [{} for _ in clbits]
+            for j in range(n_main):   # somma dei counts sulle copie twirlate
+                allc = res.get_counts(j)
+                for ci, idx in enumerate(clbits):
+                    for k, v in marginal_counts(allc, indices=idx).items():
+                        counts[ci][k] = counts[ci].get(k, 0) + v
+            if args.readout_cal:
+                c0, c1 = res.get_counts(n_main), res.get_counts(n_main + 1)
+                M_all = confusion_from_cal(c0, c1, len(phys))
+                entry["readout_assignment_error"] = [[float(M[1, 0]), float(M[0, 1])] for M in M_all]
+                entry["counts_cal"] = [{k: int(v) for k, v in c.items()} for c in (c0, c1)]
         else:
             counts = [res.get_counts(i) for i in range(3)]
-        probs = [counts_to_probs(c, q, shots) for c in counts]
+        shots_eff = sum(counts[0].values())
+        probs = [counts_to_probs(c, q, shots_eff) for c in counts]
+        if clbits is not None and args.readout_cal:
+            z_raw = correlators_from_probs(N, q, probs)
+            entry["z_measured_raw"] = z_raw.tolist()
+            entry["signs_correct_raw"] = int(np.sum(np.sign(z_raw) == np.sign(z_exact)))
+            probs = [mitigate_probs(p, M_all[ci * q:(ci + 1) * q]) for ci, p in enumerate(probs)]
         z = correlators_from_probs(N, q, probs)
         a, b, p, qq = decode(N, z)
         ok = (p * qq == N and 1 < p < N)
