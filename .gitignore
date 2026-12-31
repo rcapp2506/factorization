@@ -16,3 +16,6 @@ jobs-*.json
 *_rev*.zip
 *_rev*.pdf
 Supplemental_APS.zip
+*_ver*.zip
+*_ver*.pdf
+zenodo_token.txt

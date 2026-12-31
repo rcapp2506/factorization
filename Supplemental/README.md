@@ -29,7 +29,7 @@ population cost per generation (7 GB uncompressed) and are deposited on Zenodo o
 
 ## Hardware jobs (IQM Emerald, 29 December 2026)
 
-`hardware_results/iqm/` (Table IX): one JSON per submission with, per run, the
+`hardware_results/iqm/` (Table X): one JSON per submission with, per run, the
 instance, seed, final parameters, physical qubits, transpiled circuit statistics,
 measured counts per basis, exact and measured correlators, signs, decoded factors,
 job identifiers and the calibration-set identifier; `submitted_jobs.log` lists the
@@ -47,5 +47,5 @@ python magellano_results/_scripts/analyze_cesga.py                              
 python magellano_results/_scripts/analyze_curato.py                                    # Table VIII
 python magellano_results/_scripts/analyze_budget.py k3_DIFFERENTIALEVOLUTION_it3000    # Table VII (Zenodo archive)
 python magellano_results/_scripts/stats_tests.py                                       # Fisher and Mann-Whitney tests (Tables VI-VIII)
-python magellano_results/_scripts/analyze_hardware.py hardware_results/iqm/*_emerald*.json   # Table IX
+python magellano_results/_scripts/analyze_hardware.py hardware_results/iqm/*_emerald*.json   # Table X
 ```
