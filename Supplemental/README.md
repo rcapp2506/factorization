@@ -24,7 +24,7 @@ To reproduce the tables, extract the archives into `magellano_results/` and run,
 from the repository root (see `magellano_results/_scripts/`):
 
 ```
-tar -C magellano_results -xJf data/<campaign>.tar.xz
+tar -C magellano_results -xJf Supplemental/<campaign>.tar.xz
 python magellano_results/_scripts/analyze_cesga.py            # Table V
 python magellano_results/_scripts/analyze_curato.py           # Table VIII
 python magellano_results/_scripts/analyze_budget.py k3_DIFFERENTIALEVOLUTION_it3000   # Table VII
