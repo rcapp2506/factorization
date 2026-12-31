@@ -13,3 +13,4 @@ docs/*.pdf
 *:Zone.Identifier
 *.ipynb_checkpoints/
 jobs-*.json
+*_rev*.zip
