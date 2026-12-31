@@ -2,8 +2,8 @@
 
 Output records of the simulation campaigns and of the hardware jobs of
 "A Benchmark Study of Pauli Correlation Encoding for Semiprime Factorization"
-(G. Curato and R. Cappuccio). The same files are deposited on Zenodo (DOI in the
-paper) together with the k=3 budget campaign, and kept in the public repository
+(G. Curato and R. Cappuccio). The same files are deposited on Zenodo, https://doi.org/10.5281/zenodo.25832125,
+together with the k=3 budget campaign, and kept in the public repository
 https://github.com/rcapp2506/factorization (directory `Supplemental/`), where the
 code and the analysis scripts that produce every number of the paper live.
 
@@ -25,7 +25,7 @@ evaluations, elapsed time, final parameters) and the per-generation cost trace
 
 The k=3 budget campaigns of Table VII (`k3_DIFFERENTIALEVOLUTION_it300`,
 `k3_DIFFERENTIALEVOLUTION_it3000`; 10 seeds, Aer backend) also store the whole
-population cost per generation (7 GB uncompressed) and are deposited on Zenodo only.
+population cost per generation (7 GB uncompressed) and are deposited on Zenodo only (https://doi.org/10.5281/zenodo.25832125).
 
 ## Hardware jobs (IQM Emerald, 29 December 2026)
 
