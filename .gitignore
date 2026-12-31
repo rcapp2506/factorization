@@ -14,3 +14,4 @@ docs/*.pdf
 *.ipynb_checkpoints/
 jobs-*.json
 *_rev*.zip
+*_rev*.pdf
